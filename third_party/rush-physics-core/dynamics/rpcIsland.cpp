@@ -32,15 +32,33 @@
 #include "../broadphase/rpcBroadPhase.h"
 #include "rpcContact.h"
 
+#include <cstdlib>
+
 //--------------------------------------------------------------------------------------------------
 // rpcIsland
 //--------------------------------------------------------------------------------------------------
 namespace {
 
+// Production safety net: a degenerate step must never hand the game a body
+// moving at kilometres per second. Tests run with RPC_NO_VELOCITY_CLIP=1 so
+// every gate proves the solver needs NO velocity clipping at all — the root
+// cure has to hold without clamped symptoms.
+bool VelocityClipsEnabled( )
+{
+	static const bool enabled = [] {
+		const char* v = std::getenv( "RPC_NO_VELOCITY_CLIP" );
+		return !( v && v[ 0 ] == '1' );
+	}( );
+	return enabled;
+}
+
 // Public setters on purpose: the clamp is a safety net, not part of the
 // solver's velocity write-back path.
 void ClampVelocity( rpcBody* body )
 {
+	if ( !VelocityClipsEnabled( ) )
+		return;
+
 	const rpcVec3 v = body->GetLinearVelocity( );
 	const r32 v2 = rpcDot( v, v );
 	if ( v2 > RPC_MAX_LINEAR_VELOCITY * RPC_MAX_LINEAR_VELOCITY )
@@ -121,13 +139,19 @@ void rpcIsland::Solve( )
 	// Initialize velocity constraint for normal + friction and warm start
 	rpcContactSolver contactSolver;
 	contactSolver.Initialize( this );
-	contactSolver.PreSolve( m_dt );
+	contactSolver.PreSolve( );
 
 	// Solve contacts
 	for ( i32 i = 0; i < m_iterations; ++i )
 		contactSolver.Solve( );
 
 	contactSolver.ShutDown( );
+
+	// Resolve penetration with a velocity-neutral position projection:
+	// overlaps heal at any tick rate without injecting kinetic energy (the
+	// old Baumgarte-in-velocity term made --stress need a velocity clip to
+	// survive, which is exactly what the gates must not rely on).
+	contactSolver.SolvePosition( );
 
 	// Copy back state buffers
 	// Integrate positions
@@ -244,9 +268,19 @@ void rpcIsland::Initialize( )
 
 			const rpcVec3 ra = rpcMul( rotA, cp->localAnchorA );
 			const rpcVec3 rb = rpcMul( rotB, cp->localAnchorB );
-			const r32 penetration = cp->penetration + rpcDot( ra - rb, normal );
+			// Narrowphase penetration is a separation (negative = overlap),
+			// and both local anchors were frozen at the SAME world point
+			// when the manifold was created — the anchor gap was zero back
+			// then. The current surface separation is therefore the stored
+			// value plus the CURRENT anchor-to-anchor gap, centers included.
+			// (Dropping the centers left a body-size-sized positive term:
+			// the solver saw a fake separation, position correction was
+			// dead, and overlapping piles never healed.)
+			const r32 penetration = cp->penetration + rpcDot(
+				( cc->bodyB->m_worldCenter + rb ) - ( cc->bodyA->m_worldCenter + ra ),
+				normal );
 
-			if ( penetration < -RPC_PENETRATION_SLOP )
+			if ( penetration > RPC_PENETRATION_SLOP )
 				continue;
 
 			rpcContactState* s = c->contacts + kept;

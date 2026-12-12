@@ -521,6 +521,20 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
 
             // Suspension force along the strut (chassis up).
             (void)frame.world->ApplyForce(chassis, up * normalForce, corner.contactPoint);
+            // Newton's third law: when the ray hits ANOTHER body (a car in
+            // a pile — buried hubs too, their candidate carries the body),
+            // the strut's push must push back on it at the SAME point
+            // (force couple stays momentum- and angular-momentum-
+            // conserving). Without the reaction the chassis gains free
+            // upward momentum every substep — one-sided 29 kN pushes (4x
+            // car weight) that with velocity clips off run away to km/s in
+            // the pile-up stress (the "gyro" bug). Buried is transient now
+            // that overlaps heal via the velocity-neutral SolvePosition.
+            // Static ground needs no reaction (invMass 0 = no-op).
+            if (hit.body != kInvalidBody && hit.body != chassis) {
+                (void)frame.world->ApplyForce(hit.body, up * -normalForce,
+                                              corner.contactPoint);
+            }
         } else {
             corner.grounded = false;
             corner.suspensionLength = maxLen;

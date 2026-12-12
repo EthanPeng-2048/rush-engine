@@ -2,6 +2,8 @@ module;
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -189,7 +191,15 @@ public:
         config.newContactsPerStep = 0;  // unlimited: contacts ARE the anti-penetration work
         // TGS: solve every substep (480 Hz stiffness) but detect once per frame
         // (60 Hz). The game steps 8 substeps per frame at 480 Hz.
-        config.contactRefreshSubsteps = 4;
+        // Detect every substep. Decimating detection (TGS-4) saved ~15% step
+        // time but let manifold normals/depths go stale by up to 4 substeps —
+        // at high angular rates (w·dt ≈ 1 rad/substep) the solver then does
+        // work against stale geometry and PUMPS energy: with velocity clips
+        // off the pile-up stress ran away to km/s. Fresh detection is both
+        // stable without clips AND faster in the current code (894 vs 732
+        // steps/s at 120 cars / 480 Hz) because healed overlaps churn fewer
+        // pairs.
+        config.contactRefreshSubsteps = 1;
         return config;
     }
 
@@ -415,9 +425,146 @@ RushPhysicsCore::~RushPhysicsCore() = default;
 
 void RushPhysicsCore::SetGravity(const Vec3& gravity) { impl_->scene.SetGravity(ToRpc(gravity)); }
 
+// --- APEX_PHYS_SPIKE: per-substep ω/v jump attribution ------------------------
+// Diagnosis aid for "collision launches a car into a tumble": snapshot every
+// adapter body around the force phase and around the contact solve; when a
+// body jumps past the threshold in ONE substep, print which phase did it plus
+// that step's buffered forces / contact events for the body. Enabled with
+// APEX_PHYS_SPIKE=1; zero cost when off (flag is read once).
+constexpr float kSpikeDw = 1.5f;   // rad/s in one substep
+constexpr float kSpikeDvy = 1.0f;  // m/s vertical in one substep
+constexpr int kSpikeMaxPrint = 20000;
+
+bool SpikeTraceEnabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("APEX_PHYS_SPIKE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+struct SpikeSnap {
+    std::vector<rpcVec3> w;
+    std::vector<rpcVec3> v;
+};
+
+struct SpikeForce {
+    BodyHandle handle = 0;
+    Vec3 force;
+    Vec3 point;
+};
+
+void SpikeSnapshot(const BodyTable& table, SpikeSnap& out) {
+    out.w.resize(table.bodies.size());
+    out.v.resize(table.bodies.size());
+    for (size_t i = 0; i < table.bodies.size(); ++i) {
+        rpcBody* b = table.bodies[i];
+        if (b) {
+            out.w[i] = b->GetAngularVelocity();
+            out.v[i] = b->GetLinearVelocity();
+        } else {
+            out.w[i] = rpcVec3{};
+            out.v[i] = rpcVec3{};
+        }
+    }
+}
+
+void SpikeReport(unsigned step, const char* phase, BodyHandle h, const SpikeSnap& a,
+                 const SpikeSnap& b, const BodyTable& table,
+                 const std::vector<SpikeForce>* forces,
+                 const std::vector<ContactEvent>* contacts) {
+    static int printed = 0;
+    if (printed >= kSpikeMaxPrint || h >= a.w.size() || h >= b.w.size()) return;
+    const rpcVec3 dw{b.w[h].x - a.w[h].x, b.w[h].y - a.w[h].y, b.w[h].z - a.w[h].z};
+    const rpcVec3 dv{b.v[h].x - a.v[h].x, b.v[h].y - a.v[h].y, b.v[h].z - a.v[h].z};
+    const float dwLen = std::sqrt(dw.x * dw.x + dw.y * dw.y + dw.z * dw.z);
+    const float dvLen = std::sqrt(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z);
+    if (dwLen < kSpikeDw && std::fabs(dv.y) < kSpikeDvy) return;
+    ++printed;
+    rpcBody* body = table.Get(h);
+    const rpcTransform tx = body ? body->GetTransform() : rpcTransform{};
+    std::fprintf(stderr,
+                 "[spike] step=%u h=%u phase=%s |dw|=%.2f dw=(%.2f,%.2f,%.2f) "
+                 "|dv|=%.2f dv=(%.2f,%.2f,%.2f) w=(%.1f,%.1f,%.1f) v=(%.1f,%.1f,%.1f) "
+                 "pos=(%.2f,%.2f,%.2f)",
+                 step, static_cast<unsigned>(h), phase, dwLen, dw.x, dw.y, dw.z, dvLen, dv.x,
+                 dv.y, dv.z, b.w[h].x, b.w[h].y, b.w[h].z, b.v[h].x, b.v[h].y, b.v[h].z,
+                 tx.position.x, tx.position.y, tx.position.z);
+    if (body) {
+        const rpcMat3& iw = body->GetInvInertiaWorld();
+        std::fprintf(stderr, " invI=(%.4g,%.4g,%.4g) im=%.5g lc=(%.2f,%.2f,%.2f)",
+                     iw.ex.x, iw.ey.y, iw.ez.z, body->GetInvMass(),
+                     body->GetLocalCenter().x, body->GetLocalCenter().y,
+                     body->GetLocalCenter().z);
+    }
+    if (forces) {
+        int shown = 0;
+        for (const SpikeForce& f : *forces) {
+            if (f.handle != h || shown >= 6) continue;
+            std::fprintf(stderr, " F=(%.0f,%.0f,%.0f)@(%.2f,%.2f,%.2f)", f.force.x, f.force.y,
+                         f.force.z, f.point.x, f.point.y, f.point.z);
+            ++shown;
+        }
+    }
+    if (contacts) {
+        int shown = 0;
+        for (const ContactEvent& e : *contacts) {
+            if ((e.bodyA != h && e.bodyB != h) || shown >= 4) continue;
+            std::fprintf(stderr, " C(part=%d/%d impact=%.1f n=(%.2f,%.2f,%.2f))", e.partA,
+                         e.partB, e.impactSpeed, e.worldNormal.x, e.worldNormal.y,
+                         e.worldNormal.z);
+            ++shown;
+        }
+    }
+    std::fputc('\n', stderr);
+}
+
+// Pumping detector: exponential rolling sum (τ ≈ 50 substeps ≈ 0.1 s at
+// 480 Hz) of each body's per-phase Δv.y. A slow vertical build-up that never
+// crosses the per-step spike threshold still shows up here, attributed to
+// the phase that produced it.
+void SpikeRolling(unsigned step, BodyHandle h, float dy, bool forcePhase,
+                  const BodyTable& table, float vy,
+                  const std::vector<SpikeForce>* forces) {
+    static std::vector<float> rollF;
+    static std::vector<float> rollC;
+    static int printed = 0;
+    const size_t n = table.bodies.size();
+    if (rollF.size() < n) {
+        rollF.resize(n, 0.f);
+        rollC.resize(n, 0.f);
+    }
+    if (h >= n) return;
+    std::vector<float>& roll = forcePhase ? rollF : rollC;
+    roll[h] = roll[h] * 0.98f + dy;
+    if (printed >= 100000 || (roll[h] > -3.f && roll[h] < 3.f)) return;
+    ++printed;
+    rpcBody* b = table.Get(h);
+    const rpcTransform tx = b ? b->GetTransform() : rpcTransform{};
+    std::fprintf(stderr, "[pump] step=%u h=%u phase=%s roll=%.2f y=%.2f vy=%.2f",
+                 step, static_cast<unsigned>(h), forcePhase ? "force" : "contact", roll[h],
+                 tx.position.y, vy);
+    if (forces) {
+        int shown = 0;
+        for (const SpikeForce& f : *forces) {
+            if (f.handle != h || shown >= 5) continue;
+            std::fprintf(stderr, " F=(%.0f,%.0f,%.0f)@(%.2f,%.2f,%.2f)", f.force.x, f.force.y,
+                         f.force.z, f.point.x, f.point.y, f.point.z);
+            ++shown;
+        }
+    }
+    std::fputc('\n', stderr);
+}
+
 void RushPhysicsCore::Step(float dt) {
     using Clock = std::chrono::steady_clock;
     const Clock::time_point wrapStart = diag_ ? Clock::now() : Clock::time_point{};
+    // APEX_PHYS_SPIKE: phase snapshots around forces / contact solve.
+    static unsigned spikeStep = 0;
+    ++spikeStep;
+    const bool spike = SpikeTraceEnabled();
+    SpikeSnap spike0;
+    if (spike) SpikeSnapshot(impl_->bodies, spike0);
     // Aggregate the buffered forces into one impulse application per body:
     // linear impulses sum directly, world angular impulses sum as well
     // (r x J), so each body pays one inertia application instead of ~11.
@@ -436,11 +583,41 @@ void RushPhysicsCore::Step(float dt) {
         body->ApplyLinearImpulse(ToRpc(impl_->impulses.Linear(handle)));
         body->ApplyAngularImpulse(ToRpc(impl_->impulses.Angular(handle)));
     }
+    SpikeSnap spike1;
+    if (spike) {
+        SpikeSnapshot(impl_->bodies, spike1);
+        std::vector<SpikeForce> spikeForces;
+        spikeForces.reserve(impl_->pendingForces.size());
+        for (const Impl::PendingForce& pf : impl_->pendingForces)
+            spikeForces.push_back({pf.handle, pf.force, pf.point});
+        for (size_t h = 0; h < impl_->bodies.bodies.size(); ++h) {
+            if (impl_->bodies.bodies[h]) {
+                SpikeReport(spikeStep, "force", static_cast<BodyHandle>(h), spike0, spike1,
+                            impl_->bodies, &spikeForces, nullptr);
+                SpikeRolling(spikeStep, static_cast<BodyHandle>(h),
+                             spike1.v[h].y - spike0.v[h].y, true, impl_->bodies, spike1.v[h].y,
+                             &spikeForces);
+            }
+        }
+    }
     impl_->pendingForces.clear();
     (void)dt;  // rpcScene advances by the dt fixed at construction (1/240).
     const Clock::time_point sceneStart = diag_ ? Clock::now() : Clock::time_point{};
     impl_->scene.Step();
     const Clock::time_point sceneEnd = diag_ ? Clock::now() : Clock::time_point{};
+    if (spike) {
+        SpikeSnap spike2;
+        SpikeSnapshot(impl_->bodies, spike2);
+        for (size_t h = 0; h < impl_->bodies.bodies.size(); ++h) {
+            if (impl_->bodies.bodies[h]) {
+                SpikeReport(spikeStep, "contact", static_cast<BodyHandle>(h), spike1, spike2,
+                            impl_->bodies, nullptr, &impl_->contacts);
+                SpikeRolling(spikeStep, static_cast<BodyHandle>(h),
+                             spike2.v[h].y - spike1.v[h].y, false, impl_->bodies, spike2.v[h].y,
+                             nullptr);
+            }
+        }
+    }
 
     // Accumulate stage timings into means (the last substep alone is often
     // empty, so a single-step report would read as zeros). Zero-cost when

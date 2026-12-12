@@ -43,7 +43,7 @@ struct rpcContactState
 	r32 penetration;			// Depth of penetration from collision
 	r32 normalImpulse;			// Accumulated normal impulse
 	r32 tangentImpulse[ 2 ];	// Accumulated friction impulse
-	r32 bias;					// Restitution + baumgarte
+	r32 bias;					// Restitution only (position work lives in SolvePosition)
 	r32 normalMass;				// Normal constraint mass
 	r32 tangentMass[ 2 ];		// Tangent constraint mass
 	// Index of the manifold point this state came from. Island setup drops
@@ -75,8 +75,10 @@ struct rpcContactSolver
 	void Initialize( rpcIsland *island );
 	void ShutDown( void );
 
-	void PreSolve( r32 dt );
+	void PreSolve( void );
 	void Solve( void );
+	// Velocity-neutral penetration resolution; runs once after Solve().
+	void SolvePosition( void );
 
 	rpcIsland *m_island;
 	rpcContactConstraintState *m_contacts;

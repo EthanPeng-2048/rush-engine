@@ -37,8 +37,6 @@
 
 #define RPC_SLEEP_TIME r32( 0.5 )
 
-#define RPC_BAUMGARTE r32( 0.2 )
-
 #define RPC_PENETRATION_SLOP r32( 0.05 )
 
 // Leaf margin added to every proxy AABB. Larger = fewer re-insertions but more
@@ -47,10 +45,11 @@
 // still covers a car's per-substep travel at 480 Hz (~0.15 m at 250 km/h).
 #define RPC_AABB_MARGIN r32( 0.2 )
 
-// Positional (Baumgarte) correction budget per step, in metres. Without this
-// cap a deep overlap — a pile-up, a car spawned inside another car — turns into
-// a correction *velocity* of depth/dt (hundreds of m/s at 480 Hz) and launches
-// the bodies. Box2D caps the same term with b2_maxLinearCorrection.
+// Per-substep POSITION correction budget, in metres, for
+// rpcContactSolver::SolvePosition (velocity-neutral overlap resolution).
+// Bounding the distance — not a velocity — keeps deep overlaps (pile-ups,
+// overlapping spawns) resolving over several substeps without teleporting,
+// and it cannot inject kinetic energy at any tick rate.
 #define RPC_MAX_LINEAR_CORRECTION r32( 0.2 )
 
 // Absolute velocity guards. A racing sim never needs these numbers; they exist

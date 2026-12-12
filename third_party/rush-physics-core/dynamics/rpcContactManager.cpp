@@ -284,7 +284,6 @@ void rpcContactManager::RemoveFromBroadphase( rpcBody *body )
 //--------------------------------------------------------------------------------------------------
 i32 rpcContactManager::PruneSeparatedContacts( void )
 {
-	const r32 slop = -RPC_PENETRATION_SLOP;
 	i32 removed = 0;
 
 	rpcContactConstraint* constraint = m_contactList;
@@ -308,9 +307,17 @@ i32 rpcContactManager::PruneSeparatedContacts( void )
 		{
 			const rpcContact& cp = constraint->manifold.contacts[ i ];
 			const rpcVec3 normal = rpcMul( rotA, cp.localNormalA );
-			const rpcVec3 drift = rpcMul( rotA, cp.localAnchorA ) - rpcMul( rotB, cp.localAnchorB );
+			// Same re-projection as rpcIsland::Initialize: separation =
+			// stored narrowphase value + current anchor gap (both anchors
+			// were born at the same world point, centers included).
+			// Positive = apart; anything within slop still touches.
+			const rpcVec3 anchorA =
+				constraint->bodyA->m_worldCenter + rpcMul( rotA, cp.localAnchorA );
+			const rpcVec3 anchorB =
+				constraint->bodyB->m_worldCenter + rpcMul( rotB, cp.localAnchorB );
+			const r32 separation = cp.penetration + rpcDot( anchorB - anchorA, normal );
 
-			if ( cp.penetration + rpcDot( drift, normal ) >= slop )
+			if ( separation <= RPC_PENETRATION_SLOP )
 			{
 				touching = true;
 				break;

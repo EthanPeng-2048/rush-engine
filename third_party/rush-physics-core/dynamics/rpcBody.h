@@ -125,6 +125,8 @@ public:
 
 	r32 GetMass( ) const;
 	r32 GetInvMass( ) const;
+	// Read-only world-space inverse inertia (diagnostics / adapters).
+	const rpcMat3& GetInvInertiaWorld( ) const { return m_invInertiaWorld; }
 
 	// Union of the body's fat shape AABBs in world space. Maintained by
 	// SynchronizeProxies/AddBox; the dynamic ray sweep scans these (a few KB for

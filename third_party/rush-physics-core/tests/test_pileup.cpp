@@ -142,12 +142,14 @@ int main(int argc, char** argv) {
     int seconds = 3;          // simulated seconds
     int hz = 480;
     float spawnSpread = 1.5f;  // cars spawn inside this radius -> instant pile
+    float crashSpeed = 60.f;   // per-column speed in head-on mode (m/s)
     bool treeRays = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cars") == 0 && i + 1 < argc) cars = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) seconds = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--hz") == 0 && i + 1 < argc) hz = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--spread") == 0 && i + 1 < argc) spawnSpread = static_cast<float>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--speed") == 0 && i + 1 < argc) crashSpeed = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--tree-rays") == 0) treeRays = true;
     }
     if (cars < 1) cars = 1;
@@ -172,13 +174,13 @@ int main(int argc, char** argv) {
         rpcVec3 v(0.f, 0.f, 0.f);
         float yaw = 0.f;
         if (crashMode) {
-            // Two columns driving into each other at 60 m/s: head-on car-vs-car
+            // Two columns driving into each other: head-on car-vs-car
             // impacts, the case players hit when the pack piles into a corner.
             const int row = i / 2;
             const bool south = (i % 2) == 0;
             const float z = south ? 40.f + row * 6.f : -(40.f + row * 6.f);
             p = rpcVec3((i % 4 < 2 ? -9.f : 9.f), 0.55f, z);
-            v = rpcVec3(0.f, 0.f, south ? -60.f : 60.f);
+            v = rpcVec3(0.f, 0.f, south ? -crashSpeed : crashSpeed);
             yaw = south ? 3.14159265f : 0.f;
         } else {
             // Ring layout with heavy overlap: every car starts inside the pile.
@@ -201,6 +203,8 @@ int main(int argc, char** argv) {
     int worstContacts = 0;
     int worstIslands = 0;
     int worstPoints = 0;
+    double maxY = 0.0;
+    double maxW = 0.0;
     unsigned long long worstNodes = 0;
     unsigned long long worstLeaves = 0;
     rpcScene::Stats worstStats{};
@@ -253,7 +257,15 @@ int main(int argc, char** argv) {
             if (!Finite(body->GetTransform().position) || !Finite(body->GetLinearVelocity()) ||
                 !Finite(body->GetAngularVelocity())) {
                 ++nonFinite;
+                continue;
             }
+            const double y = body->GetTransform().position.y;
+            if (y > maxY) maxY = y;
+            const rpcVec3 w = body->GetAngularVelocity();
+            const double sw = std::sqrt(static_cast<double>(w.x) * w.x +
+                                        static_cast<double>(w.y) * w.y +
+                                        static_cast<double>(w.z) * w.z);
+            if (sw > maxW) maxW = sw;
         }
         if (nonFinite > 0) {
             ++badSteps;
@@ -275,8 +287,8 @@ int main(int argc, char** argv) {
         if (d > escapees) escapees = d;
     }
 
-    std::printf("pileup result: mean=%.3f ms/step worst=%.1f ms  badSteps=%d  maxRadius=%.1f  escaped=%d\n",
-                totalStepMs / steps, worstStepMs, badSteps, escapees, far);
+    std::printf("pileup result: mean=%.3f ms/step worst=%.1f ms  badSteps=%d  maxRadius=%.1f  escaped=%d  maxY=%.2f  maxW=%.1f\n",
+                totalStepMs / steps, worstStepMs, badSteps, escapees, far, maxY, maxW);
     std::printf("  peak: contacts=%d points=%d islands=%d  worst-step breakdown: "
                 "narrow=%.1f build=%.1f solve=%.1f sync=%.1f ms  tree nodes=%llu leaves=%llu\n",
                 worstContacts, worstPoints, worstIslands, worstStats.narrowphaseMs,

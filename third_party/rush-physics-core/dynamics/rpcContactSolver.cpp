@@ -68,7 +68,7 @@ void rpcContactSolver::ShutDown( void )
 }
 
 //--------------------------------------------------------------------------------------------------
-void rpcContactSolver::PreSolve( r32 dt )
+void rpcContactSolver::PreSolve( void )
 {
 	for ( i32 i = 0; i < m_contactCount; ++i )
 	{
@@ -102,13 +102,13 @@ void rpcContactSolver::PreSolve( r32 dt )
 				c->tangentMass[ i ] = rpcInvert( tm[ i ] );
 			}
 
-			// Precalculate bias factor. The penetration depth that feeds the
-			// correction velocity is clamped to RPC_MAX_LINEAR_CORRECTION, so
-			// deep overlap (pile-up, overlapping spawn) resolves over several
-			// steps instead of ejecting the bodies at depth/dt.
-			const r32 pen = rpcMax( rpcMin( r32( 0.0 ), c->penetration + RPC_PENETRATION_SLOP ),
-			                        -RPC_MAX_LINEAR_CORRECTION );
-			c->bias = -RPC_BAUMGARTE * (r32( 1.0 ) / dt) * pen;
+			// Position work does NOT live in the velocity solve: Baumgarte-
+			// as-velocity injects real kinetic energy (0.2/dt × depth reached
+			// 19 m/s at 480 Hz and launched piles skyward), which would force
+			// the gates to hide behind a velocity clip. Penetration is
+			// resolved by the energy-neutral projection in SolvePosition();
+			// `bias` carries restitution only — a physical bounce term.
+			c->bias = r32( 0.0 );
 
 			// Warm start contact
 			rpcVec3 P = cs->normal * c->normalImpulse;
@@ -212,5 +212,49 @@ void rpcContactSolver::Solve( )
 		m_velocities[ cs->indexA ].w = wA;
 		m_velocities[ cs->indexB ].v = vB;
 		m_velocities[ cs->indexB ].w = wB;
+	}
+}
+
+//--------------------------------------------------------------------------------------------------
+// Energy-neutral penetration resolution. Moves world centers apart along the
+// contact normal WITHOUT touching linear/angular velocity, so no kinetic
+// energy is created at any tick rate — this is what lets the gates run with
+// RPC_NO_VELOCITY_CLIP=1. Depth per contact is bounded by
+// RPC_MAX_LINEAR_CORRECTION, a POSITION budget in metres (not a velocity
+// clip); over-correction separates the pair, which simply stops firing the
+// next substep, so the budget cannot accumulate into a launch.
+void rpcContactSolver::SolvePosition( void )
+{
+	for ( i32 i = 0; i < m_contactCount; ++i )
+	{
+		rpcContactConstraintState *cs = m_contacts + i;
+
+		for ( i32 j = 0; j < cs->contactCount; ++j )
+		{
+			rpcContactState *c = cs->contacts + j;
+
+			// Narrowphase convention: negative = overlap.
+			if ( c->penetration >= -RPC_PENETRATION_SLOP )
+				continue;
+
+			r32 depth = -( c->penetration + RPC_PENETRATION_SLOP );
+			if ( depth > RPC_MAX_LINEAR_CORRECTION )
+				depth = RPC_MAX_LINEAR_CORRECTION;
+
+			const r32 totalInvMass = cs->mA + cs->mB;
+			if ( totalInvMass <= r32( 0.0 ) )
+				continue;
+
+			rpcBody *bodyA = m_island->m_bodies[ cs->indexA ];
+			rpcBody *bodyB = m_island->m_bodies[ cs->indexB ];
+
+			// Normal points A -> B: push each side away, weighted by inverse
+			// mass (statics have mA/mB = 0 and never move).
+			const rpcVec3 push = cs->normal * ( depth / totalInvMass );
+			if ( cs->mA > r32( 0.0 ) )
+				bodyA->m_worldCenter -= push * cs->mA;
+			if ( cs->mB > r32( 0.0 ) )
+				bodyB->m_worldCenter += push * cs->mB;
+		}
 	}
 }

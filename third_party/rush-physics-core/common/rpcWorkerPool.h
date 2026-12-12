@@ -15,6 +15,8 @@
 #define RPCWORKERPOOL_H
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -58,6 +60,11 @@ private:
 	alignas(64) std::atomic<i32> m_taskCount{ 0 };
 	void ( *m_fn )( i32, void* ) = nullptr;
 	void* m_arg = nullptr;
+	// Idle hand-off: after a short spin, workers BLOCK here instead of
+	// yield-looping — a yield-loop thread stays runnable and burns a full
+	// core per worker (an idle hw-1 pool saturated every logical processor).
+	std::mutex m_waitMutex;
+	std::condition_variable m_waitCv;
 };
 
 #endif // RPCWORKERPOOL_H
