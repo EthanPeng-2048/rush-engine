@@ -46,6 +46,7 @@ add_library(rush-engine STATIC
     src/core/map_io.cpp
     src/core/map_csv.cpp
     src/core/map_obj.cpp
+    src/core/map_validate.cpp
     src/core/paths_impl.cpp
     src/core/version.cpp
     src/input/input_system.cpp

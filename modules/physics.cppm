@@ -30,16 +30,14 @@ struct ChassisSnapshot {
 };
 
 // Convention for BodyDesc.userData on track surfaces: the pointer carries a
-// SurfaceType value cast through uintptr_t — never a real pointer. Ray hits
-// and contact events report it back so the vehicle can pick grip / damage
-// per surface without coordinate hacks.
-enum class SurfaceType : uintptr_t {
-    None = 0,
-    Road = 1,
-    Grass = 2,
-    Gravel = 3,
-    Wall = 4,
-};
+// SurfaceClass value cast through uintptr_t — never a real pointer. Ray hits
+// and contact events report it back so the vehicle can pick grip / damage per
+// surface without coordinate hacks.
+//
+// The enum lives in rush.engine.core: the same value is the surface field of
+// a map Material (docs/track-v3.md §3), so physics and map data must not each
+// own a copy of it.
+using SurfaceType = SurfaceClass;
 
 inline void* SurfaceTag(SurfaceType type) {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(type));

@@ -48,7 +48,7 @@ bool ReadWholeFile(const std::string& path, std::string& out) {
     return true;
 }
 
-struct Material {
+struct MtlColor {
     float kd[3] = {1.f, 1.f, 1.f};
     std::string mapKd;
 };
@@ -97,16 +97,29 @@ int ResolveIndex(int idx, size_t count) {
     return -1;
 }
 
+// Parser output, shared by the v3 PropProto and the transitional v2
+// BuildingProto wrapper so there is exactly one OBJ implementation.
+struct ParsedMesh {
+    std::string name;
+    std::vector<float> positions;
+    std::vector<float> normals;
+    std::vector<float> uvs;
+    std::vector<uint8_t> colors;
+    std::vector<uint32_t> indices;
+    std::vector<uint8_t> textureBytes;
+    std::vector<BoxCollider> colliders;
+};
+
 }  // namespace
 
-bool LoadBuildingProtoFromObj(const std::string& objPath, MapData::BuildingProto& out) {
+bool ParseObj(const std::string& objPath, ParsedMesh& out) {
     std::ifstream in(objPath);
     if (!in) return false;
 
     std::vector<float> rawPos, rawNrm, rawUv;
     std::map<std::array<int, 3>, uint32_t> cornerMap;
     std::vector<std::array<int, 3>> faceCorners;
-    std::map<std::string, Material> materials;
+    std::map<std::string, MtlColor> materials;
     std::string currentMtl;
     bool haveTexture = false;
 
@@ -163,7 +176,7 @@ bool LoadBuildingProtoFromObj(const std::string& objPath, MapData::BuildingProto
                     mtlName = mt[1];
                     materials[mtlName];  // ensure default
                 } else if (mt[0] == "Kd" && mt.size() >= 4 && !mtlName.empty()) {
-                    Material& m = materials[mtlName];
+                    MtlColor& m = materials[mtlName];
                     m.kd[0] = std::stof(mt[1]);
                     m.kd[1] = std::stof(mt[2]);
                     m.kd[2] = std::stof(mt[3]);
@@ -254,7 +267,7 @@ bool LoadBuildingProtoFromObj(const std::string& objPath, MapData::BuildingProto
             std::vector<std::string> f;
             while (std::getline(ss, field, ',')) f.push_back(Trim(field));
             if (f.size() < 6) continue;
-            MapData::BuildingProto::Collider c;
+            BoxCollider c;
             c.center = {std::stof(f[0]), std::stof(f[1]), std::stof(f[2])};
             c.halfExtents = {std::stof(f[3]), std::stof(f[4]), std::stof(f[5])};
             if (c.halfExtents.x <= 0.f || c.halfExtents.y <= 0.f || c.halfExtents.z <= 0.f) {
@@ -262,6 +275,41 @@ bool LoadBuildingProtoFromObj(const std::string& objPath, MapData::BuildingProto
             }
             out.colliders.push_back(c);
         }
+    }
+    return true;
+}
+
+bool LoadPropProtoFromObj(const std::string& objPath, PropProto& out) {
+    ParsedMesh m;
+    if (!ParseObj(objPath, m)) return false;
+    out.name = std::move(m.name);
+    out.builtin = -1;
+    out.positions = std::move(m.positions);
+    out.normals = std::move(m.normals);
+    out.uvs = std::move(m.uvs);
+    out.colors = std::move(m.colors);
+    out.indices = std::move(m.indices);
+    out.textureBytes = std::move(m.textureBytes);
+    out.colliders = std::move(m.colliders);
+    return true;
+}
+
+bool LoadBuildingProtoFromObj(const std::string& objPath, MapData::BuildingProto& out) {
+    ParsedMesh m;
+    if (!ParseObj(objPath, m)) return false;
+    out.name = std::move(m.name);
+    out.positions = std::move(m.positions);
+    out.normals = std::move(m.normals);
+    out.uvs = std::move(m.uvs);
+    out.colors = std::move(m.colors);
+    out.indices = std::move(m.indices);
+    out.textureBytes = std::move(m.textureBytes);
+    out.colliders.reserve(m.colliders.size());
+    for (const BoxCollider& c : m.colliders) {
+        MapData::BuildingProto::Collider bc;
+        bc.center = c.center;
+        bc.halfExtents = c.halfExtents;
+        out.colliders.push_back(bc);
     }
     return true;
 }

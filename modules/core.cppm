@@ -132,6 +132,120 @@ inline float Signf(float v) { return v >= 0.f ? 1.f : -1.f; }
 
 
 
+// ---- 表面与断面（docs/track-v3.md §3）----------------------------------
+// 材质是表面语义的唯一真源：物理摩擦、渲染颜色、L3 判罚都读同一处。
+// SurfaceClass 是物理行为类（碰撞语义），SurfaceType 在 rush.engine.physics
+// 里就是它的别名 —— 一个枚举一处定义。
+enum class SurfaceClass : uintptr_t {
+    None = 0,
+    Road = 1,
+    Grass = 2,
+    Gravel = 3,
+    Wall = 4,
+};
+
+struct Material {
+    std::string id;                  // "asphalt" / "kerb" / "grass" ...
+    float friction = 0.9f;           // 物理：库仑摩擦
+    float restitution = 0.f;
+    float color[4] = {1.f, 1.f, 1.f, 1.f};
+    // 沿弧长交替的第二色（路缘红白、上海蓝白沥青缓冲）。period = 0 不交替。
+    float altColor[4] = {1.f, 1.f, 1.f, 1.f};
+    float altPeriod = 0.f;           // 米
+    SurfaceClass surface = SurfaceClass::Road;
+};
+
+// 断面折线的一个折点：横向偏移 / 相对中线高差 / 材质。路拱、抬高的路缘、
+// 沥青缓冲、堤坡是同一个机制，左右不对称天然成立。
+struct ProfilePoint {
+    float lateral = 0.f;   // 米，+右 −左，中线为 0
+    float dh = 0.f;        // 米，相对中线平面（负 = 下沉）
+    int material = 0;      // Material 索引
+};
+
+struct CrossSection {
+    std::string name;
+    std::vector<ProfilePoint> points;   // 按 lateral 升序，点数 ≥ 2
+};
+
+// 走廊样品。distance 不入盘 —— 采样时由弧长求出，避免派生数据成为第二份真源。
+struct CorridorSample {
+    Vec3 position;
+    int section = 0;       // CrossSection 索引；相邻样品不同 → 过渡插值（§4.3）
+};
+
+enum class ZoneKind : int {
+    Drs = 0,
+    PitSpeed = 1,
+    Sector = 2,
+};
+
+// 语义区：按所属走廊的弧长比例（0..1）。
+struct Zone {
+    ZoneKind kind = ZoneKind::Drs;
+    float startFrac = 0.f, endFrac = 0.f;
+};
+
+// 走廊：主赛道 / pit lane。open 走廊（pit）不首尾相连。
+struct Corridor {
+    std::string name;
+    std::vector<CorridorSample> samples;
+    std::vector<Zone> zones;
+    bool closed = true;
+    bool terrainBlend = true;   // false = 不参与地形混合（上跨桥/隧道）
+};
+
+enum class MarkingKind : int {
+    StartFinish = 0,   // param0 = 宽（米）, param1 = 长（米）
+    DrsLine = 1,       // param0 = 横向中心偏移, param1 = 线宽
+    SectorLine = 2,    // param0 = 横向中心偏移, param1 = 线宽
+};
+
+struct Marking {
+    MarkingKind kind = MarkingKind::StartFinish;
+    float startFrac = 0.f, endFrac = 0.f;
+    float param0 = 0.f, param1 = 0.f;
+};
+
+// 整数中心的轴对齐盒，供 props 持久化碰撞用（运行时见 §12：只存不建）。
+struct BoxCollider {
+    Vec3 center;
+    Vec3 halfExtents;
+};
+
+// 放置物原型：程序化几何（builtin >= 0）或内嵌网格（builtin == -1）二选一。
+// 内嵌网格字段与 v2 建筑原型一一对应（positions/normals/uvs/colors/indices/
+// textureBytes 压缩字节原样保存）。
+struct PropProto {
+    std::string name;
+    int builtin = -1;                  // 0 = tree；-1 = 用下面内嵌网格
+    std::vector<float> positions;      // 3 per vertex
+    std::vector<float> normals;        // 3 per vertex
+    std::vector<float> uvs;            // 2 per vertex（空 = 无贴图）
+    std::vector<uint8_t> colors;       // 4 RGBA per vertex
+    std::vector<uint32_t> indices;
+    std::vector<uint8_t> textureBytes;
+    std::vector<BoxCollider> colliders;   // 仅持久化
+};
+
+struct PropInstance {
+    int proto = 0;
+    Vec3 position;          // y 是地形相对偏移
+    float yawDeg = 0.f;
+    float scale = 1.f;
+};
+
+// 一条赛道一种天光：清屏渐变 / 雾 / 方向光都从这里取。
+struct Environment {
+    float skyTop[3] = {0.f, 0.f, 0.f};
+    float skyBottom[3] = {0.f, 0.f, 0.f};
+    float fogColor[3] = {0.6f, 0.7f, 0.8f};
+    float fogDensity = 0.f;            // 0 = 无雾
+    float sunDir[3] = {0.4f, 0.8f, 0.2f};
+    float sunIntensity = 1.f;
+    float ambient[3] = {0.30f, 0.33f, 0.37f};
+};
+
 // Key-value config persisted next to the EXE as config.rushconf (KVRec).
 // Section/key API is unchanged for game code; storage is KVRec under the hood.
 class Config {
@@ -215,6 +329,17 @@ struct MapData {
     std::vector<BuildingProto> buildingProtos;
     std::vector<BuildingInstance> buildings;
 
+    // --- v3（docs/track-v3.md）：剖面 + 材质 + 走廊 + props + 环境 ---
+    // 空 materials = 用内置缺省表（DefaultMaterials 的顺序即索引）。
+    std::vector<Material> materials;
+    std::vector<CrossSection> sections;
+    std::vector<Corridor> corridors;   // [0] = 主赛道
+    std::vector<Marking> markings;
+    std::vector<PropProto> propProtos;
+    std::vector<PropInstance> props;
+    Environment environment;
+    bool hasEnvironment = false;   // 作者未写 environment.csv 时由渲染端兜底
+
     // Regular height-post grid (sorted unique axes + row-major heights).
     std::vector<float> gridX, gridZ;
     std::vector<float> gridY;  // gridZ.size() rows x gridX.size() cols
@@ -225,6 +350,16 @@ struct MapData {
     float TerrainHeight(float x, float z) const;
     float MinTerrainY() const;
 };
+
+// 内置材质表：mapconv 缺省与运行时兜底读同一份，id 顺序稳定（索引即契约）。
+std::vector<Material> DefaultMaterials();
+
+// 材质表访问：map.materials 为空时返回 DefaultMaterials() 的副本引用。
+const std::vector<Material>& MaterialTable(const MapData& map);
+
+// 结构校验（作者源与写入前的统一门禁）：材质索引/剖面折点顺序/引用/语义区
+// 越界。false 时 why 给出第一条错误。
+bool ValidateMap(const MapData& map, std::string& why);
 
 // Load mapsRoot/<name>.rushmap (optional .rushmap suffix on name tolerated).
 // Missing/corrupt file or centerline < 3 points => ok=false.
@@ -245,10 +380,13 @@ bool SaveMapToFile(const std::string& path, const MapData& map);
 // uses LoadMapData only.
 MapData LoadMapFromCsvDir(const std::string& dir);
 
-// Authoring import: parse one building prototype from an OBJ file (plus
-// sibling MTL texture, optional <name>.colliders.csv). Texture bytes are
-// stored compressed exactly as authored. False when the file is missing or
-// has no triangles.
+// Authoring import: parse one embedded-mesh prop prototype from an OBJ file
+// (plus sibling MTL texture, optional <name>.colliders.csv). Texture bytes are
+// stored compressed exactly as authored. False when the file is missing or has
+// no triangles.
+bool LoadPropProtoFromObj(const std::string& objPath, PropProto& out);
+
+// Transitional v2 alias, deleted with the v2 building section (track-v3.md §10).
 bool LoadBuildingProtoFromObj(const std::string& objPath, MapData::BuildingProto& out);
 
 // Data root for config.rushconf and assets/: resolved once at first use so the
