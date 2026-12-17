@@ -265,6 +265,11 @@ rush::Result<BodyHandle> Qu3eWorld::CreateBody(const BodyDesc& desc) {
                                                                 desc.halfExtents.z));
         }
         const q3Box* box = body->AddBox(boxDef);
+        // Ray hits report the BOX payload, contacts report the body one. The
+        // legacy single-box path used to leave the box payload null, so every
+        // surface tag (road/grass/gravel/wall) vanished for qu3e ray hits and
+        // the vehicle lost its grip model on that backend.
+        box->SetUserdata(desc.userData);
         impl_->boxToBody[box] = impl_->nextHandle;
         firstBox = const_cast<q3Box*>(box);
     }

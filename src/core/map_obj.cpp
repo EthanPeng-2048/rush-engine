@@ -97,8 +97,7 @@ int ResolveIndex(int idx, size_t count) {
     return -1;
 }
 
-// Parser output, shared by the v3 PropProto and the transitional v2
-// BuildingProto wrapper so there is exactly one OBJ implementation.
+// Parser output before PropProto: one OBJ implementation, one output shape.
 struct ParsedMesh {
     std::string name;
     std::vector<float> positions;
@@ -291,26 +290,6 @@ bool LoadPropProtoFromObj(const std::string& objPath, PropProto& out) {
     out.indices = std::move(m.indices);
     out.textureBytes = std::move(m.textureBytes);
     out.colliders = std::move(m.colliders);
-    return true;
-}
-
-bool LoadBuildingProtoFromObj(const std::string& objPath, MapData::BuildingProto& out) {
-    ParsedMesh m;
-    if (!ParseObj(objPath, m)) return false;
-    out.name = std::move(m.name);
-    out.positions = std::move(m.positions);
-    out.normals = std::move(m.normals);
-    out.uvs = std::move(m.uvs);
-    out.colors = std::move(m.colors);
-    out.indices = std::move(m.indices);
-    out.textureBytes = std::move(m.textureBytes);
-    out.colliders.reserve(m.colliders.size());
-    for (const BoxCollider& c : m.colliders) {
-        MapData::BuildingProto::Collider bc;
-        bc.center = c.center;
-        bc.halfExtents = c.halfExtents;
-        out.colliders.push_back(bc);
-    }
     return true;
 }
 

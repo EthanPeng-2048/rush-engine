@@ -41,6 +41,7 @@ set(RUSH_ENGINE_RAYLIB_TARGET "" CACHE STRING "Externally provided raylib target
 #   import rush.engine.core;      math, config, paths, Result
 #   import rush.engine.physics;   IPhysicsWorld + qu3e/nudge/rush-physics-core
 #   import rush.engine.render;    IRenderer + raylib/null backends
+#   import rush.engine.track;     TrackModel + 剖面求值 + 网格/碰撞构建器
 add_library(rush-engine STATIC
     src/core/config_impl.cpp
     src/core/map_io.cpp
@@ -60,6 +61,10 @@ add_library(rush-engine STATIC
     src/physics/raycast_probe.cpp  # TEMP probe — remove with the perf work
     src/render/null_impl.cpp
     src/render/texture_decode.cpp
+    src/track/collision.cpp
+    src/track/geometry.cpp
+    src/track/mesh_chunker.cpp
+    src/track/track_model.cpp
     src/ui/ui_impl.cpp
 )
 target_sources(rush-engine PUBLIC
@@ -72,6 +77,7 @@ target_sources(rush-engine PUBLIC
         modules/events.cppm
         modules/job.cppm
         modules/runtime.cppm
+        modules/track.cppm
         modules/ui.cppm
 )
 

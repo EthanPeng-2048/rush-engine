@@ -17,14 +17,9 @@ module rush.engine.core;
 // CSV authoring import for tools/mapconv. Runtime game path uses LoadMapData
 // (.rushmap) only — this file exists so the converter can share MapData.
 //
-// Two author layouts are accepted:
-//   v3 (docs/track-v3.md §9.1)  track.csv rows `x, z, y, profile[, corridor]`
-//                               + sections/materials/markings/props/zones/
-//                                 environment
-//   v2 (legacy, read-only)      track.csv rows `x, z, y, width, grass_l,
-//                               gravel_l, grass_r, gravel_r` + decor/buildings
-// v2 stays readable so `mapconv --upgrade` can migrate an existing source tree
-// and so the v2 runtime mirror keeps working until the L2 switch.
+// Layout: docs/track-v3.md §9.1 — track.csv rows `x, z, y, profile[, corridor
+// [, closed]]` plus sections/materials/markings/props/zones/environment/terrain
+// and optional props/<name>.obj meshes.
 
 namespace apex {
 
@@ -125,19 +120,6 @@ struct MaterialTableBuilder {
     }
 };
 
-// 主赛道折线（v3 corridor 优先，v2 中线兜底）：只用于放置物的距离提示。
-std::vector<Vec3> CenterlinePoints(const MapData& map) {
-    std::vector<Vec3> out;
-    if (!map.corridors.empty()) {
-        out.reserve(map.corridors.front().samples.size());
-        for (const CorridorSample& s : map.corridors.front().samples) out.push_back(s.position);
-    } else {
-        out.reserve(map.centerline.size());
-        for (const MapData::WayPoint& w : map.centerline) out.push_back(w.position);
-    }
-    return out;
-}
-
 }  // namespace
 
 MapData LoadMapFromCsvDir(const std::string& dir) {
@@ -187,7 +169,6 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
     if (matBuilder.materialized) map.materials = matBuilder.table;
 
     // ---- track.csv（必需；v2 行 or v3 行）----
-    bool hasV3Track = false;
     {
         std::ifstream in(root / "track.csv");
         if (!in) return MapData{};
@@ -198,21 +179,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
             const std::vector<std::string> f = SplitCsv(line);
             if (f.size() < 4) continue;
 
-            if (f.size() >= 8 && IsNumber(f[3])) {
-                // v2 row: width + 两侧 grass/gravel 缓冲
-                MapData::WayPoint w;
-                w.position = {std::stof(f[0]), std::stof(f[2]), std::stof(f[1])};
-                w.width = std::stof(f[3]);
-                w.grassLeft = std::stof(f[4]);
-                w.gravelLeft = std::stof(f[5]);
-                w.grassRight = std::stof(f[6]);
-                w.gravelRight = std::stof(f[7]);
-                map.centerline.push_back(w);
-                continue;
-            }
-
-            // v3 row: x, z, y, profile[, corridor[, closed]]
-            hasV3Track = true;
+            // row: x, z, y, profile[, corridor[, closed]]
             if (map.sections.empty()) {
                 Fail("track.csv: v3 行引用了剖面但目录里没有 sections.csv");
                 return MapData{};
@@ -247,8 +214,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
             map.corridors[static_cast<size_t>(ci)].samples.push_back(s);
         }
     }
-    if (!hasV3Track && map.centerline.size() < 3) return MapData{};
-    if (hasV3Track && !map.corridors.empty() && map.corridors.front().name != "main") {
+    if (!map.corridors.empty() && map.corridors.front().name != "main") {
         Fail("track.csv: corridors[0] 必须是主赛道（corridor 列留空或写 main）");
         return MapData{};
     }
@@ -292,61 +258,6 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
         }
     }
 
-    // ---- decor.csv（v2，可选）----
-    {
-        std::ifstream in(root / "decor.csv");
-        std::string line;
-        while (std::getline(in, line)) {
-            if (IsCommentOrEmpty(line)) continue;
-            const std::vector<std::string> f = SplitCsv(line);
-            if (f.size() < 5) continue;
-            MapData::Decor d;
-            d.type = (f[0] == "tree") ? 0 : 1;
-            d.position = {std::stof(f[1]), std::stof(f[3]), std::stof(f[2])};
-            d.scale = std::stof(f[4]);
-            map.decor.push_back(d);
-        }
-    }
-
-    // ---- buildings.csv（v2，可选）----
-    // Columns: proto, x, z, y, yaw_deg, scale   (y = terrain-relative offset)
-    // Prototypes live at buildings/<proto>.obj (+ optional .mtl/.png/
-    // .colliders.csv) and are embedded into the map as mesh payloads.
-    {
-        std::ifstream in(root / "buildings.csv");
-        if (in) {
-            std::map<std::string, int> protoIndex;
-            std::string line;
-            while (std::getline(in, line)) {
-                if (IsCommentOrEmpty(line)) continue;
-                const std::vector<std::string> f = SplitCsv(line);
-                if (f.size() < 6) continue;
-                const std::string& protoName = f[0];
-                auto found = protoIndex.find(protoName);
-                if (found == protoIndex.end()) {
-                    MapData::BuildingProto proto;
-                    const std::filesystem::path objPath =
-                        root / "buildings" / (protoName + ".obj");
-                    if (!LoadBuildingProtoFromObj(objPath.string(), proto)) {
-                        std::fprintf(stderr, "map_csv: missing/invalid building obj '%s'\n",
-                                     objPath.string().c_str());
-                        return MapData{};
-                    }
-                    found = protoIndex.emplace(protoName,
-                                               static_cast<int>(map.buildingProtos.size()))
-                                .first;
-                    map.buildingProtos.push_back(std::move(proto));
-                }
-                MapData::BuildingInstance b;
-                b.proto = found->second;
-                b.position = {std::stof(f[1]), std::stof(f[3]), std::stof(f[2])};
-                b.yawDeg = std::stof(f[4]);
-                b.scale = std::stof(f[5]);
-                map.buildings.push_back(b);
-            }
-        }
-    }
-
     // ---- props.csv（v3，可选）----
     // Columns: proto, x, z, y, yaw_deg, scale. `tree` is the procedural
     // builtin; any other name loads props/<name>.obj as an embedded mesh.
@@ -354,7 +265,6 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
         std::ifstream in(root / "props.csv");
         if (in) {
             std::map<std::string, int> protoIndex;
-            const std::vector<Vec3> polyline = CenterlinePoints(map);
             std::string line;
             while (std::getline(in, line)) {
                 if (IsCommentOrEmpty(line)) continue;
@@ -387,28 +297,6 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
                 p.yawDeg = std::stof(f[4]);
                 p.scale = std::stof(f[5]);
 
-                // 与中线的距离只做提示：spline 比作者折线更宽，压线是有意为之
-                // 也说不定（pit 建筑就在走廊边上）。
-                float bestD2 = 1e30f;
-                for (size_t i = 0; i + 1 < polyline.size(); ++i) {
-                    const Vec3 a = polyline[i];
-                    const Vec3 c = polyline[i + 1];
-                    const Vec3 ab = c - a;
-                    const float len2 = LengthSq(ab);
-                    const float t = len2 > 1e-6f
-                                        ? Clampf(Dot(p.position - a, ab) / len2, 0.f, 1.f)
-                                        : 0.f;
-                    const Vec3 closest = a + ab * t;
-                    const float dx = p.position.x - closest.x;
-                    const float dz = p.position.z - closest.z;
-                    bestD2 = std::min(bestD2, dx * dx + dz * dz);
-                }
-                if (bestD2 < 30.f * 30.f) {
-                    std::fprintf(stderr,
-                                 "map_csv: prop '%s' is close to the centerline "
-                                 "(%.1f m) — check corridor clearance\n",
-                                 protoName.c_str(), std::sqrt(bestD2));
-                }
                 map.props.push_back(p);
             }
         }
@@ -468,16 +356,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
             zone.endFrac = Clampf(std::stof(f[2]), 0.f, 1.f);
             if (zone.endFrac <= zone.startFrac) continue;
 
-            if (map.corridors.empty()) {
-                // v2 地图：主赛道只有中线镜像，DRS 区留在 v2 字段上。
-                if (zk == ZoneKind::Drs) {
-                    MapData::DrsZone legacy;
-                    legacy.start = zone.startFrac;
-                    legacy.end = zone.endFrac;
-                    map.drsZones.push_back(legacy);
-                }
-                continue;
-            }
+            if (map.corridors.empty()) continue;
             const std::string corridorName = f.size() >= 4 && !f[3].empty() ? f[3] : "main";
             int target = -1;
             for (size_t ci = 0; ci < map.corridors.size(); ++ci) {
@@ -533,8 +412,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
         }
     }
 
-    map.ok = map.centerline.size() >= 3 ||
-             (!map.corridors.empty() && map.corridors.front().samples.size() >= 3);
+    map.ok = !map.corridors.empty() && map.corridors.front().samples.size() >= 3;
     return map;
 }
 

@@ -1,0 +1,576 @@
+module;
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <string>
+#include <vector>
+
+module rush.engine.track;
+
+// 采样与剖面求值：v3 的唯一几何真源。网格构建器与碰撞构建器都只从这里取
+// 几何（docs/track-v3.md §4.1/§4.2）。
+
+namespace apex {
+
+namespace {
+
+const Vec3 kUp{0.f, 1.f, 0.f};
+
+// Cubic Hermite with chord-length-bounded tangents (the road-spline standard):
+// the tangent at each knot is the neighbor-chord DIRECTION scaled to the
+// segment length, so wildly different segment lengths (long straights next to
+// short corners — real circuits always have both) cannot whip a hook into the
+// curve the way finite-difference Catmull-Rom tangents do.
+Vec3 HermiteCR(const Vec3& p0, const Vec3& p1, const Vec3& p2, const Vec3& p3, float u) {
+    const float chord = std::max(Length(p2 - p1), 1e-4f);
+    const Vec3 d0 = p2 - p0;
+    const Vec3 d1 = p3 - p1;
+    const Vec3 m1 = (LengthSq(d0) > 1e-8f) ? Normalize(d0) * chord : Vec3{};
+    const Vec3 m2 = (LengthSq(d1) > 1e-8f) ? Normalize(d1) * chord : Vec3{};
+    const float u2 = u * u;
+    const float u3 = u2 * u;
+    return p1 * (2.f * u3 - 3.f * u2 + 1.f) + m1 * (u3 - 2.f * u2 + u) +
+           p2 * (-2.f * u3 + 3.f * u2) + m2 * (u3 - u2);
+}
+
+size_t WrapIndex(long long i, size_t n) {
+    const long long m = static_cast<long long>(n);
+    long long r = i % m;
+    if (r < 0) r += m;
+    return static_cast<size_t>(r);
+}
+
+// 归一化剖面：把剖面的横向坐标映射到 [0,1]，好让两份结构不同的剖面按
+// "归一化横向参数"对齐（§4.3）。
+struct NormProfile {
+    const CrossSection* section = nullptr;
+    float lo = 0.f, hi = 1.f;
+    bool ok = false;
+
+    NormProfile() = default;
+    explicit NormProfile(const CrossSection& s) : section(&s) {
+        if (s.points.size() < 2) return;
+        lo = s.points.front().lateral;
+        hi = s.points.back().lateral;
+        ok = hi > lo;
+    }
+
+    // 中线锚定：lateral=0 恒在 l=0.5，左右两侧各自线性映射到 [0,0.5]/[0.5,1]。
+    // 按 [min,max] 整体归一化在左右缓冲带不对称时会把中线推走（上海/测试赛道都
+    // 是不对称的），过渡带里的路面会整体侧移。
+    float Norm(float lateral) const {
+        if (!ok) return 0.5f;
+        if (lateral <= 0.f) return lo < 0.f ? 0.5f - 0.5f * lateral / lo : 0.5f;
+        return hi > 0.f ? 0.5f + 0.5f * lateral / hi : 0.5f;
+    }
+
+    size_t SegmentAt(float l) const {
+        const auto& pts = section->points;
+        size_t k = 0;
+        while (k + 2 < pts.size() && Norm(pts[k + 1].lateral) <= l) ++k;
+        return k;
+    }
+
+    float LateralAt(float l) const {
+        const auto& pts = section->points;
+        const size_t k = SegmentAt(l);
+        const float l0 = Norm(pts[k].lateral);
+        const float l1 = Norm(pts[k + 1].lateral);
+        const float u = l1 > l0 ? Clampf((l - l0) / (l1 - l0), 0.f, 1.f) : 0.f;
+        return Lerp(pts[k].lateral, pts[k + 1].lateral, u);
+    }
+
+    float DhAt(float l) const {
+        const auto& pts = section->points;
+        const size_t k = SegmentAt(l);
+        const float l0 = Norm(pts[k].lateral);
+        const float l1 = Norm(pts[k + 1].lateral);
+        const float u = l1 > l0 ? Clampf((l - l0) / (l1 - l0), 0.f, 1.f) : 0.f;
+        return Lerp(pts[k].dh, pts[k + 1].dh, u);
+    }
+
+    int MaterialAt(float l) const { return section->points[SegmentAt(l)].material; }
+};
+
+}  // namespace
+
+const TrackCorridor& Track::Main() const {
+    static const TrackCorridor kEmpty;
+    return corridors_.empty() ? kEmpty : corridors_.front();
+}
+
+void Track::Resample(const MapData& map, float spacing) {
+    corridors_.clear();
+    terrainRefs_.clear();
+    sections_ = map.sections;
+    materials_ = MaterialTable(map);
+    spacing_ = spacing;
+    totalLength_ = 0.f;
+    if (sections_.empty()) return;
+
+    for (const Corridor& src : map.corridors) {
+        const int knotCount = static_cast<int>(src.samples.size());
+        if (knotCount < 3) continue;
+
+        // ---- 1. 沿作者折点做稠密样条，段起点剖面随行 ----
+        struct Dense {
+            Vec3 position;
+            int section = 0;
+        };
+        std::vector<Dense> dense;
+        const int segments = src.closed ? knotCount : knotCount - 1;
+        constexpr int kPerSegment = 24;
+        auto knot = [&](int k) -> const CorridorSample& {
+            if (src.closed) return src.samples[WrapIndex(k, knotCount)];
+            return src.samples[static_cast<size_t>(std::clamp(k, 0, knotCount - 1))];
+        };
+        dense.reserve(static_cast<size_t>(segments) * kPerSegment + 1);
+        for (int s = 0; s < segments; ++s) {
+            const CorridorSample& p0 = knot(s - 1);
+            const CorridorSample& p1 = knot(s);
+            const CorridorSample& p2 = knot(s + 1);
+            const CorridorSample& p3 = knot(s + 2);
+            for (int k = 0; k < kPerSegment; ++k) {
+                const float u = static_cast<float>(k) / kPerSegment;
+                Dense d;
+                d.position = HermiteCR(p0.position, p1.position, p2.position, p3.position, u);
+                d.section = p1.section;
+                dense.push_back(d);
+            }
+        }
+        dense.push_back({knot(segments).position, knot(segments - 1).section});
+
+        std::vector<float> cum(dense.size(), 0.f);
+        for (size_t k = 1; k < dense.size(); ++k) {
+            cum[k] = cum[k - 1] + Length(dense[k].position - dense[k - 1].position);
+        }
+        const float total = cum.back();
+        if (total < 1.f) continue;
+
+        // ---- 2. 按弧长等间距重采样 ----
+        TrackCorridor c;
+        c.name = src.name;
+        c.closed = src.closed;
+        c.terrainBlend = src.terrainBlend;
+        c.length = total;
+        const int count = std::max(3, static_cast<int>(std::lround(total / spacing)));
+        c.spacing = total / static_cast<float>(count);
+        c.samples.resize(static_cast<size_t>(count));
+        size_t idx = 1;
+        for (int k = 0; k < count; ++k) {
+            const float target = static_cast<float>(k) * c.spacing;
+            while (idx + 1 < cum.size() && cum[idx] < target) ++idx;
+            const float segLen = cum[idx] - cum[idx - 1];
+            const float u = segLen > 1e-6f ? (target - cum[idx - 1]) / segLen : 0.f;
+            TrackSample s;
+            s.position = dense[idx - 1].position + (dense[idx].position - dense[idx - 1].position) * u;
+            s.section = dense[idx - 1].section;
+            s.distance = target;
+            c.samples[static_cast<size_t>(k)] = s;
+        }
+
+        // ---- 3. 切线 / 右向：用前后样品连线，避免段边界处的折角 ----
+        const size_t n = c.samples.size();
+        for (size_t k = 0; k < n; ++k) {
+            const size_t prev = c.closed ? (k + n - 1) % n : (k > 0 ? k - 1 : 0);
+            const size_t next = c.closed ? (k + 1) % n : std::min(k + 1, n - 1);
+            Vec3 forward = Normalize(c.samples[next].position - c.samples[prev].position);
+            if (LengthSq(forward) < 1e-8f) forward = Vec3{0.f, 0.f, 1.f};
+            c.samples[k].forward = forward;
+            c.samples[k].right = Normalize(Cross(kUp, forward));
+        }
+
+        // ---- 4. 水平曲率（1/半径），三点平滑；俯仰不算曲率 ----
+        if (n > 2) {
+            std::vector<float> raw(n, 0.f);
+            for (size_t k = 0; k < n; ++k) {
+                const size_t prev = c.closed ? (k + n - 1) % n : (k > 0 ? k - 1 : 0);
+                Vec3 f0 = c.samples[prev].forward;
+                Vec3 f1 = c.samples[k].forward;
+                f0.y = 0.f;
+                f1.y = 0.f;
+                if (LengthSq(f0) > 1e-8f && LengthSq(f1) > 1e-8f) {
+                    raw[k] = std::acos(Clampf(Dot(Normalize(f0), Normalize(f1)), -1.f, 1.f)) /
+                             std::max(c.spacing, 1e-3f);
+                }
+            }
+            for (size_t k = 0; k < n; ++k) {
+                float acc = 0.f;
+                for (int d = -1; d <= 1; ++d) {
+                    const long long j = static_cast<long long>(k) + d;
+                    const size_t jj = c.closed ? WrapIndex(j, n)
+                                               : static_cast<size_t>(std::clamp<long long>(j, 0, static_cast<long long>(n) - 1));
+                    acc += raw[jj];
+                }
+                c.samples[k].curvature = acc / 3.f;
+            }
+        }
+
+        // ---- 5. 语义区：比例 → 弧长 ----
+        for (const Zone& z : src.zones) {
+            if (z.endFrac <= z.startFrac) continue;
+            c.zones.push_back({z.kind, z.startFrac * total, z.endFrac * total});
+        }
+
+        // ---- 6. 地形混合参考点（只收参与混合的走廊） ----
+        if (c.terrainBlend) {
+            for (const TrackSample& s : c.samples) {
+                float reach = 0.f;
+                if (s.section >= 0 && static_cast<size_t>(s.section) < sections_.size()) {
+                    for (const ProfilePoint& p : sections_[static_cast<size_t>(s.section)].points) {
+                        reach = std::max(reach, std::fabs(p.lateral));
+                    }
+                }
+                terrainRefs_.push_back({s.position, s.right, reach});
+            }
+        }
+
+        corridors_.push_back(std::move(c));
+    }
+    totalLength_ = Main().length;
+}
+
+Track::AlignedProfile Track::AlignProfiles(int corridorId, size_t sampleIndex) const {
+    AlignedProfile out;
+    if (corridorId < 0 || static_cast<size_t>(corridorId) >= corridors_.size()) return out;
+    const TrackCorridor& c = corridors_[static_cast<size_t>(corridorId)];
+    const size_t n = c.samples.size();
+    if (n < 2) return out;
+    size_t j = sampleIndex + 1;
+    if (j >= n) {
+        if (!c.closed) return out;
+        j = 0;
+    }
+    const int secA = c.samples[sampleIndex].section;
+    const int secB = c.samples[j].section;
+    if (secA < 0 || secB < 0) return out;
+    if (static_cast<size_t>(secA) >= sections_.size() ||
+        static_cast<size_t>(secB) >= sections_.size()) {
+        return out;
+    }
+    const NormProfile a(sections_[static_cast<size_t>(secA)]);
+    const NormProfile b(sections_[static_cast<size_t>(secB)]);
+    if (!a.ok || !b.ok) return out;
+
+    // 归一化折点位置的并集：两份剖面结构不同时也能逐点对齐。
+    std::vector<float> ls;
+    ls.reserve(sections_[static_cast<size_t>(secA)].points.size() +
+               sections_[static_cast<size_t>(secB)].points.size());
+    for (const ProfilePoint& p : sections_[static_cast<size_t>(secA)].points) {
+        ls.push_back(a.Norm(p.lateral));
+    }
+    for (const ProfilePoint& p : sections_[static_cast<size_t>(secB)].points) {
+        ls.push_back(b.Norm(p.lateral));
+    }
+    ls.push_back(0.5f);   // 中线锚点：两侧各自归一化后必须显式对齐
+    std::sort(ls.begin(), ls.end());
+    ls.erase(std::unique(ls.begin(), ls.end(),
+                         [](float x, float y) { return std::fabs(x - y) < 1e-5f; }),
+             ls.end());
+    if (ls.size() < 2) return out;
+
+    out.l = ls;
+    out.latA.reserve(ls.size());
+    out.dhA.reserve(ls.size());
+    out.latB.reserve(ls.size());
+    out.dhB.reserve(ls.size());
+    for (float l : ls) {
+        out.latA.push_back(a.LateralAt(l));
+        out.dhA.push_back(a.DhAt(l));
+        out.latB.push_back(b.LateralAt(l));
+        out.dhB.push_back(b.DhAt(l));
+    }
+    // 段的材质：两份剖面一致就用它；不一致时取 |lateral| 更靠外的那一份，
+    // 过渡带里不会混出第三种材质（§4.3）。
+    out.material.reserve(ls.size() - 1);
+    for (size_t k = 0; k + 1 < ls.size(); ++k) {
+        const float mid = 0.5f * (ls[k] + ls[k + 1]);
+        const int ma = a.MaterialAt(mid);
+        const int mb = b.MaterialAt(mid);
+        int m = ma;
+        if (ma != mb) {
+            m = std::fabs(a.LateralAt(mid)) >= std::fabs(b.LateralAt(mid)) ? ma : mb;
+        }
+        out.material.push_back(m);
+    }
+    out.valid = true;
+    return out;
+}
+
+void Track::FindSample(const TrackCorridor& c, float distance, size_t& index, float& t) const {
+    index = 0;
+    t = 0.f;
+    const size_t n = c.samples.size();
+    if (n < 2 || c.length <= 0.f) return;
+    float d = distance;
+    if (c.closed) {
+        d = std::fmod(d, c.length);
+        if (d < 0.f) d += c.length;
+    } else {
+        d = Clampf(d, 0.f, c.length);
+    }
+    size_t idx = static_cast<size_t>(d / c.spacing);
+    if (idx >= n) idx = n - 1;
+    index = idx;
+    t = c.spacing > 0.f ? (d - c.samples[idx].distance) / c.spacing : 0.f;
+    t = Clampf(t, 0.f, 1.f);
+}
+
+ProfileHit Track::ProfileAt(int corridorId, float distance, float lateral) const {
+    ProfileHit hit;
+    if (corridorId < 0 || static_cast<size_t>(corridorId) >= corridors_.size()) return hit;
+    const TrackCorridor& c = corridors_[static_cast<size_t>(corridorId)];
+    if (c.samples.size() < 2) return hit;
+    size_t i = 0;
+    float t = 0.f;
+    FindSample(c, distance, i, t);
+    const AlignedProfile p = AlignProfiles(corridorId, i);
+    if (!p.valid) return hit;
+
+    const size_t j = (i + 1 < c.samples.size()) ? i + 1 : 0;
+    const float lo = p.l.front();
+    const float hi = p.l.back();
+    // lateral(t, l) 单调递增 → 二分求 l
+    auto lateralAt = [&](float l) {
+        size_t k = 0;
+        while (k + 2 < p.l.size() && p.l[k + 1] <= l) ++k;
+        const float span = p.l[k + 1] - p.l[k];
+        const float u = span > 1e-8f ? Clampf((l - p.l[k]) / span, 0.f, 1.f) : 0.f;
+        const float a = Lerp(p.latA[k], p.latA[k + 1], u);
+        const float b = Lerp(p.latB[k], p.latB[k + 1], u);
+        return Lerp(a, b, t);
+    };
+    // 参考面是双线性插值（沿弧长 t 与横向 l 各自线性）。网格与碰撞把它按横向
+    // 拆成若干近似平面（见 kSlabPlanarTwist），所以这里的偏差是"细分误差"，
+    // 不是两套几何——门禁盯的就是这个误差有没有超限。
+    const float y0 = c.samples[i].position.y;
+    const float y1 = c.samples[j].position.y;
+    auto lookup = [&](float l, float& heightOut, int& matOut) {
+        size_t k = 0;
+        while (k + 2 < p.l.size() && p.l[k + 1] <= l) ++k;
+        const float span = p.l[k + 1] - p.l[k];
+        const float u = span > 1e-8f ? Clampf((l - p.l[k]) / span, 0.f, 1.f) : 0.f;
+        const float hA = Lerp(y0 + p.dhA[k], y0 + p.dhA[k + 1], u);
+        const float hB = Lerp(y1 + p.dhB[k], y1 + p.dhB[k + 1], u);
+        heightOut = Lerp(hA, hB, t);
+        matOut = p.material[k];
+    };
+
+    const float latMin = lateralAt(lo);
+    const float latMax = lateralAt(hi);
+    hit.inside = lateral >= latMin && lateral <= latMax;
+    hit.lateral = Clampf(lateral, latMin, latMax);
+
+    float l = 0.5f;
+    if (latMax - latMin > 1e-5f) {
+        float a = lo, b = hi;
+        for (int it = 0; it < 32; ++it) {
+            const float mid = 0.5f * (a + b);
+            if (lateralAt(mid) < hit.lateral) {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        l = 0.5f * (a + b);
+    }
+    float height = 0.f;
+    int mat = 0;
+    lookup(l, height, mat);
+    hit.height = height;
+    hit.material = mat;
+    return hit;
+}
+
+float Track::ProfileReach(int corridorId, float distance) const {
+    if (corridorId < 0 || static_cast<size_t>(corridorId) >= corridors_.size()) return 0.f;
+    const TrackCorridor& c = corridors_[static_cast<size_t>(corridorId)];
+    size_t i = 0;
+    float t = 0.f;
+    FindSample(c, distance, i, t);
+    const AlignedProfile p = AlignProfiles(corridorId, i);
+    if (!p.valid) return 0.f;
+    float reach = 0.f;
+    for (float v : p.latA) reach = std::max(reach, std::fabs(v));
+    for (float v : p.latB) reach = std::max(reach, std::fabs(v));
+    return reach;
+}
+
+float Track::WidthAt(float distance) const {
+    if (corridors_.empty()) return 12.f;
+    const TrackCorridor& c = Main();
+    size_t i = 0;
+    float t = 0.f;
+    FindSample(c, distance, i, t);
+    const AlignedProfile p = AlignProfiles(0, i);
+    if (!p.valid) return 12.f;
+    float width = 0.f;
+    for (size_t k = 0; k + 1 < p.l.size(); ++k) {
+        const int mi = p.material[k];
+        if (mi < 0 || static_cast<size_t>(mi) >= materials_.size()) continue;
+        if (materials_[static_cast<size_t>(mi)].surface != SurfaceClass::Road) continue;
+        const float a = Lerp(p.latA[k], p.latB[k], t);
+        const float b = Lerp(p.latA[k + 1], p.latB[k + 1], t);
+        width += std::fabs(b - a);
+    }
+    return width;
+}
+
+Vec3 Track::PositionAt(int corridorId, float distance) const {
+    if (corridorId < 0 || static_cast<size_t>(corridorId) >= corridors_.size()) return {};
+    const TrackCorridor& c = corridors_[static_cast<size_t>(corridorId)];
+    if (c.samples.empty()) return {};
+    size_t i = 0;
+    float t = 0.f;
+    FindSample(c, distance, i, t);
+    const size_t j = (i + 1 < c.samples.size()) ? i + 1
+                                                : (c.closed ? 0 : i);
+    const Vec3 a = c.samples[i].position;
+    const Vec3 b = c.samples[j].position;
+    return Vec3{Lerp(a.x, b.x, t), Lerp(a.y, b.y, t), Lerp(a.z, b.z, t)};
+}
+
+float Track::CurvatureAt(int corridorId, float distance) const {
+    if (corridorId < 0 || static_cast<size_t>(corridorId) >= corridors_.size()) return 0.f;
+    const TrackCorridor& c = corridors_[static_cast<size_t>(corridorId)];
+    if (c.samples.empty()) return 0.f;
+    size_t i = 0;
+    float t = 0.f;
+    FindSample(c, distance, i, t);
+    return c.samples[i].curvature;
+}
+
+float Track::ProjectDistance(int corridorId, const Vec3& worldPos, float hint) const {
+    if (corridorId < 0 || static_cast<size_t>(corridorId) >= corridors_.size()) return 0.f;
+    const TrackCorridor& c = corridors_[static_cast<size_t>(corridorId)];
+    if (c.samples.empty()) return 0.f;
+
+    // Neighbourhood search around the hint: a car moves < 1 m per frame, so a
+    // small window finds the best sample for a fraction of the full-scan cost.
+    // The hint is only trusted when it lands within the window's reach.
+    if (hint >= 0.f && c.length > 0.f) {
+        const float h = c.closed ? std::fmod(hint, c.length) : Clampf(hint, 0.f, c.length);
+        const int center = static_cast<int>(h / c.spacing);
+        const int win = static_cast<int>(20.f / c.spacing) + 2;  // +-20 m
+        const int n = static_cast<int>(c.samples.size());
+        float bestErr = 1e30f;
+        float bestDist = hint;
+        for (int k = -win; k <= win; ++k) {
+            int idx = center + k;
+            if (c.closed) {
+                idx = ((idx % n) + n) % n;
+            } else if (idx < 0 || idx >= n) {
+                continue;
+            }
+            const TrackSample& s = c.samples[static_cast<size_t>(idx)];
+            const float err = LengthSq(s.position - worldPos);
+            if (err < bestErr) {
+                bestErr = err;
+                bestDist = s.distance;
+            }
+        }
+        if (bestErr < 25.f * 25.f) return bestDist;
+    }
+
+    float bestDist = 0.f;
+    float bestErr = 1e30f;
+    for (const TrackSample& s : c.samples) {
+        const float err = LengthSq(s.position - worldPos);
+        if (err < bestErr) {
+            bestErr = err;
+            bestDist = s.distance;
+        }
+    }
+    return bestDist;
+}
+
+bool Track::InZone(ZoneKind kind, float distance, int corridorId) const {
+    if (corridorId < 0 || static_cast<size_t>(corridorId) >= corridors_.size()) return false;
+    for (const ZoneRange& z : corridors_[static_cast<size_t>(corridorId)].zones) {
+        if (z.kind == kind && z.Contains(distance)) return true;
+    }
+    return false;
+}
+
+int Track::SurfaceAt(const Vec3& worldPos, int corridorId) const {
+    if (corridorId < 0 || static_cast<size_t>(corridorId) >= corridors_.size()) return -1;
+    const TrackCorridor& c = corridors_[static_cast<size_t>(corridorId)];
+    const float d = ProjectDistance(corridorId, worldPos);
+    size_t i = 0;
+    float t = 0.f;
+    FindSample(c, d, i, t);
+    const Vec3 right = c.samples[i].right;
+    const float lateral = Dot(worldPos - c.samples[i].position, right);
+    const ProfileHit hit = ProfileAt(corridorId, d, lateral);
+    return hit.inside ? hit.material : -1;
+}
+
+Vec3 Track::StartPosition(int gridSlot) const {
+    if (corridors_.empty() || Main().samples.empty()) return {0.f, 1.f, 0.f};
+    // Stagger grid slots back along the centerline, alternating sides.
+    const float back = 8.f + static_cast<float>(gridSlot) * 9.f;
+    const float d = totalLength_ - back;
+    const Vec3 center = PositionAt(d);
+    const Vec3 fwd = ForwardAt(d);
+    const Vec3 right = Normalize(Cross(kUp, fwd));
+    const float side = (gridSlot % 2 == 0) ? -2.6f : 2.6f;
+    return center + right * side + Vec3{0.f, 0.55f, 0.f};
+}
+
+Quat Track::StartRotation() const {
+    const Vec3 fwd = ForwardAt(totalLength_ - 8.f);
+    return Quat::FromAxisAngle(kUp, std::atan2(fwd.x, fwd.z));
+}
+
+float Track::TotalLength() const { return totalLength_; }
+
+Vec3 Track::PositionAt(float distance) const { return PositionAt(0, distance); }
+
+float Track::CurvatureAt(float distance) const { return CurvatureAt(0, distance); }
+
+float Track::ProjectDistance(const Vec3& worldPos, float hint) const {
+    return ProjectDistance(0, worldPos, hint);
+}
+
+bool Track::InDrsZone(float distance) const { return InZone(ZoneKind::Drs, distance, 0); }
+
+Vec3 Track::ForwardAt(float distance) const {
+    if (corridors_.empty() || Main().samples.empty()) return {0.f, 0.f, 1.f};
+    const TrackCorridor& c = Main();
+    size_t i = 0;
+    float t = 0.f;
+    FindSample(c, distance, i, t);
+    Vec3 forward = c.samples[i].forward;
+    const size_t j = (i + 1 < c.samples.size()) ? i + 1 : (c.closed ? 0 : i);
+    if (j != i) forward = Normalize(c.samples[i].forward * (1.f - t) + c.samples[j].forward * t);
+    return LengthSq(forward) > 1e-8f ? forward : Vec3{0.f, 0.f, 1.f};
+}
+
+void Track::Build(const MapData& map, IPhysicsWorld& world, IRenderer& renderer) {
+    Dispose(renderer);
+    BuildOffline(map, world);
+    BuildMeshes(map, renderer);
+}
+
+void Track::BuildOffline(const MapData& map, IPhysicsWorld& world) {
+    Resample(map, 4.f);
+    BuildCollision(map, world);
+}
+
+void Track::BuildMeshes(const MapData& map, IRenderer& renderer) {
+    BuildGeometry(map, renderer);
+}
+
+void Track::Dispose(IRenderer& renderer) {
+    for (const Draw& d : draws_) {
+        if (d.mesh != kInvalidMesh) renderer.DestroyMesh(d.mesh);
+    }
+    draws_.clear();
+    for (TextureHandle t : textures_) {
+        if (t != kInvalidTexture) renderer.DestroyTexture(t);
+    }
+    textures_.clear();
+    bodyHandles_.clear();
+}
+
+}  // namespace apex

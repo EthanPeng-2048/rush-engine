@@ -732,6 +732,10 @@ rush::Result<BodyHandle> RushPhysicsCore::CreateBody(const BodyDesc& desc) {
         if (!box) {
             EX_FAIL("rpc: AddBox returned null");
         }
+        // Ray hits report the BOX payload (contacts report the body one), so
+        // the legacy single-box path must carry desc.userData too — otherwise
+        // every surface tag (road/grass/gravel/wall) is lost on this backend.
+        box->SetUserdata(desc.userData);
         impl_->boxToBody[box] = impl_->nextHandle;
         firstBox = const_cast<rpcBox*>(box);
     }

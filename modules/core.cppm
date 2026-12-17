@@ -96,6 +96,30 @@ inline Vec3 TransformDirection(const Transform& t, const Vec3& d) {
     return Rotate(t.rotation, d);
 }
 
+// 从正交基构造四元数（参数是列：x/y/z 方向）。碰撞斜盒要贴合路面段的真实
+// 平面取向——倾角（roll）+ 坡度（pitch）+ 航向（yaw）用三次轴角拼出来的顺序
+// 会引入误差，直接给基更准也更省。
+inline Quat QuatFromBasis(const Vec3& bx, const Vec3& by, const Vec3& bz) {
+    const float m00 = bx.x, m01 = by.x, m02 = bz.x;
+    const float m10 = bx.y, m11 = by.y, m12 = bz.y;
+    const float m20 = bx.z, m21 = by.z, m22 = bz.z;
+    const float trace = m00 + m11 + m22;
+    if (trace > 0.f) {
+        const float s = std::sqrt(trace + 1.f) * 2.f;
+        return Quat{(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s};
+    }
+    if (m00 > m11 && m00 > m22) {
+        const float s = std::sqrt(1.f + m00 - m11 - m22) * 2.f;
+        return Quat{0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s};
+    }
+    if (m11 > m22) {
+        const float s = std::sqrt(1.f + m11 - m00 - m22) * 2.f;
+        return Quat{(m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s};
+    }
+    const float s = std::sqrt(1.f + m22 - m00 - m11) * 2.f;
+    return Quat{(m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s};
+}
+
 // Stores the 4x4 matrix M with M * (p, 1) == TransformPoint(t, p) as 16
 // floats in row-major order (out[row*4 + col]). This matches raylib's Matrix
 // aggregate member order (m0, m4, m8, m12, m1, ...), so the values can be
@@ -271,63 +295,11 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> values_;
 };
 
-// Data-driven map loaded from a .rushmap file (KVRec v2). Authoring still
-// goes Python/CSV -> tools/mapconv -> <name>.rushmap; runtime only reads
+// Data-driven map loaded from a .rushmap file (KVRec, format_version 3).
+// Authoring goes CSV -> tools/mapconv -> <name>.rushmap; runtime only reads
 // the binary form.
 struct MapData {
-    struct WayPoint {
-        Vec3 position;
-        float width = 12.f;
-        float grassLeft = 0.f, gravelLeft = 0.f;
-        float grassRight = 0.f, gravelRight = 0.f;
-    };
-
-    struct Decor {
-        int type = 0;  // 0 = tree
-        Vec3 position;
-        float scale = 1.f;
-    };
-
-    // Custom building prototype: embedded triangle mesh plus an optional
-    // base-color texture (PNG/JPG bytes, decoded at runtime). Colliders are
-    // persisted for a future collision pass and ignored by the runtime today;
-    // an empty list means permanent scenery (e.g. grandstands).
-    struct BuildingProto {
-        struct Collider {
-            Vec3 center;
-            Vec3 halfExtents;
-        };
-
-        std::string name;
-        std::vector<float> positions;     // 3 per vertex
-        std::vector<float> normals;       // 3 per vertex
-        std::vector<float> uvs;           // 2 per vertex (empty = untextured)
-        std::vector<uint8_t> colors;      // 4 RGBA per vertex
-        std::vector<uint32_t> indices;
-        std::vector<uint8_t> textureBytes;
-        std::vector<Collider> colliders;
-    };
-
-    struct BuildingInstance {
-        int proto = 0;          // index into buildingProtos
-        Vec3 position;          // y is a terrain-relative offset
-        float yawDeg = 0.f;
-        float scale = 1.f;
-    };
-
-    // DRS activation zone as a lap-length fraction (0..1). Converted to
-    // arc length by Track::Build.
-    struct DrsZone {
-        float start = 0.f;
-        float end = 0.f;
-    };
-
     std::string name;
-    std::vector<WayPoint> centerline;
-    std::vector<Decor> decor;
-    std::vector<DrsZone> drsZones;
-    std::vector<BuildingProto> buildingProtos;
-    std::vector<BuildingInstance> buildings;
 
     // --- v3（docs/track-v3.md）：剖面 + 材质 + 走廊 + props + 环境 ---
     // 空 materials = 用内置缺省表（DefaultMaterials 的顺序即索引）。
@@ -362,7 +334,7 @@ const std::vector<Material>& MaterialTable(const MapData& map);
 bool ValidateMap(const MapData& map, std::string& why);
 
 // Load mapsRoot/<name>.rushmap (optional .rushmap suffix on name tolerated).
-// Missing/corrupt file or centerline < 3 points => ok=false.
+// Missing/corrupt file or corridors[0] with < 3 samples => ok=false.
 MapData LoadMapData(const std::string& mapsRoot, const std::string& name);
 
 // Map basenames under mapsRoot (*.rushmap). Empty on failure.
@@ -375,9 +347,9 @@ bool SaveMapData(const std::string& mapsRoot, const std::string& name, const Map
 MapData LoadMapFromFile(const std::string& path);
 bool SaveMapToFile(const std::string& path, const MapData& map);
 
-// Authoring import: read a CSV map directory (track/terrain/decor/zones/
-// buildings + buildings/*.obj). Used by tools/mapconv; runtime game path
-// uses LoadMapData only.
+// Authoring import: read a v3 CSV map directory (track/sections/materials/
+// markings/props/zones/environment/terrain + props/*.obj). Used by
+// tools/mapconv; runtime game path uses LoadMapData only.
 MapData LoadMapFromCsvDir(const std::string& dir);
 
 // Authoring import: parse one embedded-mesh prop prototype from an OBJ file
@@ -385,9 +357,6 @@ MapData LoadMapFromCsvDir(const std::string& dir);
 // stored compressed exactly as authored. False when the file is missing or has
 // no triangles.
 bool LoadPropProtoFromObj(const std::string& objPath, PropProto& out);
-
-// Transitional v2 alias, deleted with the v2 building section (track-v3.md §10).
-bool LoadBuildingProtoFromObj(const std::string& objPath, MapData::BuildingProto& out);
 
 // Data root for config.rushconf and assets/: resolved once at first use so the
 // game finds its data regardless of the working directory. Search order:
