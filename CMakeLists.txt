@@ -45,6 +45,7 @@ add_library(rush-engine STATIC
     src/core/config_impl.cpp
     src/core/map_io.cpp
     src/core/map_csv.cpp
+    src/core/map_obj.cpp
     src/core/paths_impl.cpp
     src/core/version.cpp
     src/input/input_system.cpp
@@ -57,6 +58,7 @@ add_library(rush-engine STATIC
     src/physics/collision_bus.cpp
     src/physics/raycast_probe.cpp  # TEMP probe — remove with the perf work
     src/render/null_impl.cpp
+    src/render/texture_decode.cpp
     src/ui/ui_impl.cpp
 )
 target_sources(rush-engine PUBLIC
@@ -78,6 +80,9 @@ target_include_directories(rush-engine PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
+# stb_image (decode-only) for embedded building textures; implementation
+# lives in src/render/texture_decode.cpp.
+target_include_directories(rush-engine PRIVATE third_party/stb_image)
 target_link_libraries(rush-engine
     PUBLIC exstl::exstl qu3e nudge rush-physics-core
     # kvrec is implementation-only (map_io/config_impl); keep it off the

@@ -68,6 +68,13 @@ struct TextureData {
     const uint8_t* pixels = nullptr;
 };
 
+// Decode a compressed image payload (PNG/JPG) into RGBA8 pixels (stb_image).
+// The pixels are decoder-allocated: free with FreeTexturePixels after handing
+// them to IRenderer::CreateTexture, which copies immediately. An empty
+// TextureData means the payload was missing or undecodable.
+TextureData DecodeTexture(const std::vector<uint8_t>& compressed);
+void FreeTexturePixels(const uint8_t* pixels);
+
 using TextureHandle = uint32_t;
 constexpr TextureHandle kInvalidTexture = 0;
 

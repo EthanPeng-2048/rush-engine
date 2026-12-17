@@ -17,7 +17,7 @@ namespace apex {
 
 namespace {
 
-constexpr std::uint64_t kMapFormatVersion = 1;
+constexpr std::uint64_t kMapFormatVersion = 2;
 
 std::uint64_t FloatBits(float f) {
     std::uint32_t bits = 0;
@@ -43,6 +43,34 @@ std::vector<std::uint64_t> PackFloats(const std::vector<float>& in) {
     std::vector<std::uint64_t> out;
     out.reserve(in.size());
     for (float f : in) out.push_back(FloatBits(f));
+    return out;
+}
+
+// Building mesh payloads ride as raw little-endian blobs (Str fields) so a
+// float costs 4 bytes instead of the 8-byte bit-packed UIntArray convention.
+std::string BlobFromFloats(const std::vector<float>& in) {
+    std::string out(in.size() * sizeof(float), '\0');
+    if (!in.empty()) std::memcpy(out.data(), in.data(), in.size() * sizeof(float));
+    return out;
+}
+
+std::string BlobFromU32s(const std::vector<std::uint32_t>& in) {
+    std::string out(in.size() * sizeof(std::uint32_t), '\0');
+    if (!in.empty()) std::memcpy(out.data(), in.data(), in.size() * sizeof(std::uint32_t));
+    return out;
+}
+
+std::vector<float> BlobToFloats(const std::string& in) {
+    const size_t n = in.size() / sizeof(float);
+    std::vector<float> out(n);
+    if (n) std::memcpy(out.data(), in.data(), n * sizeof(float));
+    return out;
+}
+
+std::vector<std::uint32_t> BlobToU32s(const std::string& in) {
+    const size_t n = in.size() / sizeof(std::uint32_t);
+    std::vector<std::uint32_t> out(n);
+    if (n) std::memcpy(out.data(), in.data(), n * sizeof(std::uint32_t));
     return out;
 }
 
@@ -173,6 +201,77 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
         root.set("decor", decor);
     }
 
+    if (!map.buildingProtos.empty()) {
+        kvrec::KeyValueRecord protos;
+        for (size_t i = 0; i < map.buildingProtos.size(); ++i) {
+            const MapData::BuildingProto& p = map.buildingProtos[i];
+            kvrec::KeyValueRecord proto;
+            proto.set("name", p.name);
+            proto.set("pos", BlobFromFloats(p.positions));
+            proto.set("nrm", BlobFromFloats(p.normals));
+            if (!p.uvs.empty()) proto.set("uv", BlobFromFloats(p.uvs));
+            if (!p.colors.empty()) {
+                proto.set("col", std::string(p.colors.begin(), p.colors.end()));
+            }
+            proto.set("idx", BlobFromU32s(p.indices));
+            if (!p.textureBytes.empty()) {
+                proto.set("tex", std::string(p.textureBytes.begin(), p.textureBytes.end()));
+            }
+            if (!p.colliders.empty()) {
+                std::vector<std::uint64_t> cx, cy, cz, hx, hy, hz;
+                cx.reserve(p.colliders.size());
+                cy.reserve(p.colliders.size());
+                cz.reserve(p.colliders.size());
+                hx.reserve(p.colliders.size());
+                hy.reserve(p.colliders.size());
+                hz.reserve(p.colliders.size());
+                for (const MapData::BuildingProto::Collider& c : p.colliders) {
+                    cx.push_back(FloatBits(c.center.x));
+                    cy.push_back(FloatBits(c.center.y));
+                    cz.push_back(FloatBits(c.center.z));
+                    hx.push_back(FloatBits(c.halfExtents.x));
+                    hy.push_back(FloatBits(c.halfExtents.y));
+                    hz.push_back(FloatBits(c.halfExtents.z));
+                }
+                proto.set("col_cx", cx);
+                proto.set("col_cy", cy);
+                proto.set("col_cz", cz);
+                proto.set("col_hx", hx);
+                proto.set("col_hy", hy);
+                proto.set("col_hz", hz);
+            }
+            protos.set(std::to_string(i), proto);
+        }
+        root.set("building_protos", protos);
+    }
+
+    if (!map.buildings.empty()) {
+        kvrec::KeyValueRecord buildings;
+        const size_t n = map.buildings.size();
+        std::vector<std::uint64_t> protos, xs, ys, zs, yaws, scales;
+        protos.reserve(n);
+        xs.reserve(n);
+        ys.reserve(n);
+        zs.reserve(n);
+        yaws.reserve(n);
+        scales.reserve(n);
+        for (const MapData::BuildingInstance& b : map.buildings) {
+            protos.push_back(static_cast<std::uint64_t>(b.proto));
+            xs.push_back(FloatBits(b.position.x));
+            ys.push_back(FloatBits(b.position.y));
+            zs.push_back(FloatBits(b.position.z));
+            yaws.push_back(FloatBits(b.yawDeg));
+            scales.push_back(FloatBits(b.scale));
+        }
+        buildings.set("proto", protos);
+        buildings.set("x", xs);
+        buildings.set("y", ys);
+        buildings.set("z", zs);
+        buildings.set("yaw", yaws);
+        buildings.set("scale", scales);
+        root.set("buildings", buildings);
+    }
+
     if (!map.drsZones.empty()) {
         kvrec::KeyValueRecord zones;
         std::vector<std::uint64_t> starts, ends;
@@ -257,6 +356,61 @@ MapData LoadMapFromFile(const std::string& path) {
                 d.position = {BitsFloat(dx[i]), BitsFloat(dy[i]), BitsFloat(dz[i])};
                 d.scale = at(scales, i, 1.f);
                 map.decor.push_back(d);
+            }
+        }
+    }
+
+    kvrec::KeyValueRecord protos;
+    if (parsed->get("building_protos", protos)) {
+        for (size_t i = 0;; ++i) {
+            kvrec::KeyValueRecord proto;
+            if (!protos.get(std::to_string(i), proto)) break;
+            MapData::BuildingProto p;
+            (void)proto.get("name", p.name);
+            std::string blob;
+            if (proto.get("pos", blob)) p.positions = BlobToFloats(blob);
+            if (proto.get("nrm", blob)) p.normals = BlobToFloats(blob);
+            if (proto.get("uv", blob)) p.uvs = BlobToFloats(blob);
+            if (proto.get("col", blob)) p.colors.assign(blob.begin(), blob.end());
+            if (proto.get("idx", blob)) p.indices = BlobToU32s(blob);
+            if (proto.get("tex", blob)) p.textureBytes.assign(blob.begin(), blob.end());
+            std::vector<std::uint64_t> cx, cy, cz, hx, hy, hz;
+            if (proto.get("col_cx", cx)) {
+                (void)proto.get("col_cy", cy);
+                (void)proto.get("col_cz", cz);
+                (void)proto.get("col_hx", hx);
+                (void)proto.get("col_hy", hy);
+                (void)proto.get("col_hz", hz);
+                const size_t cn =
+                    std::min({cx.size(), cy.size(), cz.size(), hx.size(), hy.size(), hz.size()});
+                p.colliders.reserve(cn);
+                for (size_t k = 0; k < cn; ++k) {
+                    MapData::BuildingProto::Collider c;
+                    c.center = {BitsFloat(cx[k]), BitsFloat(cy[k]), BitsFloat(cz[k])};
+                    c.halfExtents = {BitsFloat(hx[k]), BitsFloat(hy[k]), BitsFloat(hz[k])};
+                    p.colliders.push_back(c);
+                }
+            }
+            map.buildingProtos.push_back(std::move(p));
+        }
+    }
+
+    kvrec::KeyValueRecord buildings;
+    if (parsed->get("buildings", buildings)) {
+        std::vector<std::uint64_t> bprotos, bx, by, bz, yaws, scales;
+        if (buildings.get("proto", bprotos) && buildings.get("x", bx) && buildings.get("y", by) &&
+            buildings.get("z", bz)) {
+            (void)buildings.get("yaw", yaws);
+            (void)buildings.get("scale", scales);
+            const size_t bn = std::min({bprotos.size(), bx.size(), by.size(), bz.size()});
+            map.buildings.reserve(bn);
+            for (size_t i = 0; i < bn; ++i) {
+                MapData::BuildingInstance b;
+                b.proto = static_cast<int>(bprotos[i]);
+                b.position = {BitsFloat(bx[i]), BitsFloat(by[i]), BitsFloat(bz[i])};
+                b.yawDeg = at(yaws, i, 0.f);
+                b.scale = at(scales, i, 1.f);
+                map.buildings.push_back(b);
             }
         }
     }

@@ -2,6 +2,8 @@ module;
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <map>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -118,6 +120,71 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
             d.position = {std::stof(f[1]), std::stof(f[3]), std::stof(f[2])};
             d.scale = std::stof(f[4]);
             map.decor.push_back(d);
+        }
+    }
+
+    // buildings.csv — optional custom building instances. Columns:
+    //   proto, x, z, y, yaw_deg, scale   (y = terrain-relative offset)
+    // Prototypes live at buildings/<proto>.obj (+ optional .mtl/.png/
+    // .colliders.csv) and are embedded into the map as mesh payloads.
+    {
+        std::ifstream in(root / "buildings.csv");
+        if (in) {
+            std::map<std::string, int> protoIndex;
+            std::string line;
+            while (std::getline(in, line)) {
+                if (IsCommentOrEmpty(line)) continue;
+                const std::vector<std::string> f = SplitCsv(line);
+                if (f.size() < 6) continue;
+                const std::string& protoName = f[0];
+                auto found = protoIndex.find(protoName);
+                if (found == protoIndex.end()) {
+                    MapData::BuildingProto proto;
+                    const std::filesystem::path objPath =
+                        root / "buildings" / (protoName + ".obj");
+                    if (!LoadBuildingProtoFromObj(objPath.string(), proto)) {
+                        std::fprintf(stderr, "map_csv: missing/invalid building obj '%s'\n",
+                                     objPath.string().c_str());
+                        return MapData{};
+                    }
+                    found = protoIndex.emplace(protoName,
+                                               static_cast<int>(map.buildingProtos.size()))
+                                .first;
+                    map.buildingProtos.push_back(std::move(proto));
+                }
+                MapData::BuildingInstance b;
+                b.proto = found->second;
+                // Author columns: x, z, y, yaw_deg, scale -> Vec3{x,y,z}
+                b.position = {std::stof(f[1]), std::stof(f[3]), std::stof(f[2])};
+                b.yawDeg = std::stof(f[4]);
+                b.scale = std::stof(f[5]);
+
+                // Approximate corridor overlap check against the authored
+                // polyline (the built spline curves wider). Warning only —
+                // buildings stay in the map because their placement is
+                // intentional, unlike the procedural tree scatter.
+                float bestD2 = 1e30f;
+                for (size_t i = 0; i + 1 < map.centerline.size(); ++i) {
+                    const Vec3 a = map.centerline[i].position;
+                    const Vec3 c = map.centerline[i + 1].position;
+                    const Vec3 ab = c - a;
+                    const float len2 = LengthSq(ab);
+                    const float t = len2 > 1e-6f
+                                        ? Clampf(Dot(b.position - a, ab) / len2, 0.f, 1.f)
+                                        : 0.f;
+                    const Vec3 closest = a + ab * t;
+                    const float dx = b.position.x - closest.x;
+                    const float dz = b.position.z - closest.z;
+                    bestD2 = std::min(bestD2, dx * dx + dz * dz);
+                }
+                if (bestD2 < 30.f * 30.f) {
+                    std::fprintf(stderr,
+                                 "map_csv: building '%s' is close to the centerline "
+                                 "(%.1f m) — check corridor clearance\n",
+                                 protoName.c_str(), std::sqrt(bestD2));
+                }
+                map.buildings.push_back(b);
+            }
         }
     }
 

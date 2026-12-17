@@ -174,6 +174,33 @@ struct MapData {
         float scale = 1.f;
     };
 
+    // Custom building prototype: embedded triangle mesh plus an optional
+    // base-color texture (PNG/JPG bytes, decoded at runtime). Colliders are
+    // persisted for a future collision pass and ignored by the runtime today;
+    // an empty list means permanent scenery (e.g. grandstands).
+    struct BuildingProto {
+        struct Collider {
+            Vec3 center;
+            Vec3 halfExtents;
+        };
+
+        std::string name;
+        std::vector<float> positions;     // 3 per vertex
+        std::vector<float> normals;       // 3 per vertex
+        std::vector<float> uvs;           // 2 per vertex (empty = untextured)
+        std::vector<uint8_t> colors;      // 4 RGBA per vertex
+        std::vector<uint32_t> indices;
+        std::vector<uint8_t> textureBytes;
+        std::vector<Collider> colliders;
+    };
+
+    struct BuildingInstance {
+        int proto = 0;          // index into buildingProtos
+        Vec3 position;          // y is a terrain-relative offset
+        float yawDeg = 0.f;
+        float scale = 1.f;
+    };
+
     // DRS activation zone as a lap-length fraction (0..1). Converted to
     // arc length by Track::Build.
     struct DrsZone {
@@ -185,6 +212,8 @@ struct MapData {
     std::vector<WayPoint> centerline;
     std::vector<Decor> decor;
     std::vector<DrsZone> drsZones;
+    std::vector<BuildingProto> buildingProtos;
+    std::vector<BuildingInstance> buildings;
 
     // Regular height-post grid (sorted unique axes + row-major heights).
     std::vector<float> gridX, gridZ;
@@ -211,9 +240,16 @@ bool SaveMapData(const std::string& mapsRoot, const std::string& name, const Map
 MapData LoadMapFromFile(const std::string& path);
 bool SaveMapToFile(const std::string& path, const MapData& map);
 
-// Authoring import: read a CSV map directory (track/terrain/decor/zones).
-// Used by tools/mapconv; runtime game path uses LoadMapData only.
+// Authoring import: read a CSV map directory (track/terrain/decor/zones/
+// buildings + buildings/*.obj). Used by tools/mapconv; runtime game path
+// uses LoadMapData only.
 MapData LoadMapFromCsvDir(const std::string& dir);
+
+// Authoring import: parse one building prototype from an OBJ file (plus
+// sibling MTL texture, optional <name>.colliders.csv). Texture bytes are
+// stored compressed exactly as authored. False when the file is missing or
+// has no triangles.
+bool LoadBuildingProtoFromObj(const std::string& objPath, MapData::BuildingProto& out);
 
 // Data root for config.rushconf and assets/: resolved once at first use so the
 // game finds its data regardless of the working directory. Search order:
