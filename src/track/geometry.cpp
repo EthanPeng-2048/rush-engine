@@ -36,15 +36,20 @@ Color MaterialColor(const Material& m, float arcLength) {
     return Color{src[0], src[1], src[2], src[3]};
 }
 
-// 四边形：a,b 沿横向，a,c 沿前进方向；绕序跟着 (b-a, c-a) 的法线走。
+// 四边形：a,b 沿横向，a,c 沿前进方向。
+//
+// 绕序必须让几何法线 = 传入的 normal（也就是说：路面这类水平面从**上方**看是正面）。
+// a,b 沿 +right、a,c 沿 +forward 时 Cross(b-a, c-a) = Cross(right, forward) = -up，
+// 所以三角形要按 (a, c, b) 发——反着发在 rlgl 的默认背面剔除下等于路面整片消失：
+// 导出 OBJ 有面、物理能开、headless 门禁全绿，只有真机上什么都看不见。
 void PushQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
               const Vec3& normal, const Color& color, float u0, float u1, float v0, float v1) {
     const uint32_t ia = chunker.Push(a, normal, u0, v0, color);
     const uint32_t ib = chunker.Push(b, normal, u1, v0, color);
     const uint32_t ic = chunker.Push(c, normal, u0, v1, color);
     const uint32_t id = chunker.Push(d, normal, u1, v1, color);
-    chunker.PushTriangle(ia, ib, ic);
-    chunker.PushTriangle(ib, id, ic);
+    chunker.PushTriangle(ia, ic, ib);
+    chunker.PushTriangle(ib, ic, id);
 }
 
 // 竖直面（护栏侧壁），双面绘制。
@@ -265,8 +270,10 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                 if (trees.WouldOverflow(64)) upload(trees, kInvalidTexture);
 
                 const float tw = 0.16f * scale, th = 2.3f * scale;
-                const Vec3 corners[4] = {base + Vec3{-tw, 0.f, -tw}, base + Vec3{tw, 0.f, -tw},
-                                         base + Vec3{tw, 0.f, tw}, base + Vec3{-tw, 0.f, tw}};
+                // 环形顶点从上往下看必须逆时针：顺时针的话 Cross(b-a, up) 指向柱心，
+                // 树干四个侧面和树冠一起变成内翻，真机上被背面剔除吃掉（树只剩空壳）。
+                const Vec3 corners[4] = {base + Vec3{-tw, 0.f, -tw}, base + Vec3{-tw, 0.f, tw},
+                                         base + Vec3{tw, 0.f, tw}, base + Vec3{tw, 0.f, -tw}};
                 for (int k = 0; k < 4; ++k) {
                     const Vec3& a = corners[k];
                     const Vec3& b = corners[(k + 1) % 4];
@@ -282,7 +289,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                 auto ring = [&](float radius, float y, float ny, uint32_t* out) {
                     for (int k = 0; k < 6; ++k) {
                         const float ang = (static_cast<float>(k) / 6.f) * 2.f * kPi;
-                        const Vec3 dir{std::cos(ang), 0.f, std::sin(ang)};
+                        const Vec3 dir{std::cos(ang), 0.f, -std::sin(ang)};   // 逆时针（见上）
                         out[k] = trees.Push(base + dir * (radius * scale) + kUp * (y * scale),
                                             Normalize(dir + kUp * ny), 0.f, 0.f, leaf);
                     }

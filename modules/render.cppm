@@ -176,6 +176,10 @@ public:
     float FrameTime() const override;
     void CaptureScreenshot(const std::string& path) override;
 
+    // Headless gates: the meshes this backend was handed (it keeps its own copy).
+    // 绕序这类只在真机上才看得出的问题，门禁得能从这份数据里查。
+    const std::unordered_map<MeshHandle, MeshData>& Meshes() const { return meshes_; }
+
     // Debug capture: record DrawMesh calls so the composed scene can be
     // exported (DumpObj) and inspected without a GPU/window.
     bool captureDraws = false;
