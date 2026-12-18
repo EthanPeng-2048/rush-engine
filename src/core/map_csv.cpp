@@ -447,30 +447,58 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
         }
     }
 
-    // ---- markings.csv（可选）----
+    // ---- markings.csv（可选）：标线要素表（v4 P2）----
+    // corridor, u0, u1, kind, lateral0, lateral1, material[, material2]
     {
         std::ifstream in(root / "markings.csv");
         std::string line;
+        size_t lineNo = 0;
         while (std::getline(in, line)) {
+            ++lineNo;
             if (IsCommentOrEmpty(line)) continue;
             const std::vector<std::string> f = SplitCsv(line);
-            if (f.size() < 3) continue;
-            Marking m;
-            const std::string kind = Lower(f[0]);
-            if (kind == "start_finish") {
-                m.kind = MarkingKind::StartFinish;
-            } else if (kind == "drs_line") {
-                m.kind = MarkingKind::DrsLine;
-            } else if (kind == "sector_line") {
-                m.kind = MarkingKind::SectorLine;
-            } else {
-                Fail("markings.csv: 未知 kind '" + f[0] + "'");
+            if (f.size() < 7) {
+                Fail("markings.csv 第 " + std::to_string(lineNo) +
+                     " 行: 需要 corridor,u0,u1,kind,lateral0,lateral1,material");
                 return MapData{};
             }
-            m.startFrac = std::stof(f[1]);
-            m.endFrac = std::stof(f[2]);
-            if (f.size() >= 4) m.param0 = std::stof(f[3]);
-            if (f.size() >= 5) m.param1 = std::stof(f[4]);
+            MarkingSegment m;
+            const std::string corridorName = f[0].empty() ? "main" : f[0];
+            m.corridor = -1;
+            for (size_t k = 0; k < map.corridors.size(); ++k) {
+                if (map.corridors[k].name == corridorName) m.corridor = static_cast<int>(k);
+            }
+            if (m.corridor < 0) {
+                Fail("markings.csv 第 " + std::to_string(lineNo) + " 行: 未知走廊 '" +
+                     corridorName + "'");
+                return MapData{};
+            }
+            m.u0 = std::stof(f[1]);
+            m.u1 = std::stof(f[2]);
+            const std::string kind = Lower(f[3]);
+            if (kind == "solid") {
+                m.kind = MarkingKind::Solid;
+            } else if (kind == "checker") {
+                m.kind = MarkingKind::Checker;
+            } else {
+                Fail("markings.csv 第 " + std::to_string(lineNo) +
+                     " 行: kind 必须是 solid/checker");
+                return MapData{};
+            }
+            m.lateral0 = std::stof(f[4]);
+            m.lateral1 = std::stof(f[5]);
+            m.material = matBuilder.IndexOf(f[6]);
+            if (m.material < 0) {
+                Fail("markings.csv: 未知材质 id '" + f[6] + "'");
+                return MapData{};
+            }
+            if (f.size() >= 8 && !f[7].empty()) {
+                m.material2 = matBuilder.IndexOf(f[7]);
+                if (m.material2 < 0) {
+                    Fail("markings.csv: 未知材质 id '" + f[7] + "'");
+                    return MapData{};
+                }
+            }
             map.markings.push_back(m);
         }
     }

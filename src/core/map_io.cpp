@@ -18,7 +18,10 @@ namespace apex {
 
 namespace {
 
-constexpr std::uint64_t kMapFormatVersion = 4;
+// v4 模型的 blob 版本。P2 把标线从"比例点 + 两个魔法参数"换成要素表
+// （corridor / u0 / u1 / 横向范围 / 材质），字段布局变了，所以序列化升到 5：
+// 旧的 .rushmap 会被明确拒绝（重新 mapconv 一遍即可），而不是静默丢掉发车线。
+constexpr std::uint64_t kMapFormatVersion = 5;
 
 std::uint64_t FloatBits(float f) {
     std::uint32_t bits = 0;
@@ -270,22 +273,31 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
     }
 
     if (!map.markings.empty()) {
-        std::vector<std::uint32_t> kind;
-        std::vector<float> start, end, p0, p1;
-        kind.reserve(map.markings.size());
-        for (const Marking& m : map.markings) {
+        std::vector<std::uint32_t> corridor, kind, material, material2;
+        std::vector<float> u0, u1, lateral0, lateral1;
+        corridor.reserve(map.markings.size());
+        for (const MarkingSegment& m : map.markings) {
+            corridor.push_back(static_cast<std::uint32_t>(m.corridor));
+            u0.push_back(m.u0);
+            u1.push_back(m.u1);
             kind.push_back(static_cast<std::uint32_t>(m.kind));
-            start.push_back(m.startFrac);
-            end.push_back(m.endFrac);
-            p0.push_back(m.param0);
-            p1.push_back(m.param1);
+            lateral0.push_back(m.lateral0);
+            lateral1.push_back(m.lateral1);
+            material.push_back(static_cast<std::uint32_t>(m.material));
+            // material2 只在 Checker 里有意义；-1 写成一个越界值（读回来就是 -1）。
+            material2.push_back(m.material2 < 0 ? 0xFFFFFFFFu
+                                               : static_cast<std::uint32_t>(m.material2));
         }
         kvrec::KeyValueRecord markings;
+        markings.set("count", static_cast<std::uint64_t>(map.markings.size()));
+        markings.set("corridor", BlobFromU32s(corridor));
+        markings.set("u0", BlobFromFloats(u0));
+        markings.set("u1", BlobFromFloats(u1));
         markings.set("kind", BlobFromU32s(kind));
-        markings.set("start", BlobFromFloats(start));
-        markings.set("end", BlobFromFloats(end));
-        markings.set("p0", BlobFromFloats(p0));
-        markings.set("p1", BlobFromFloats(p1));
+        markings.set("lateral0", BlobFromFloats(lateral0));
+        markings.set("lateral1", BlobFromFloats(lateral1));
+        markings.set("material", BlobFromU32s(material));
+        markings.set("material2", BlobFromU32s(material2));
         root.set("markings", markings);
     }
 
@@ -384,7 +396,8 @@ MapData LoadMapFromFile(const std::string& path) {
     if (version != kMapFormatVersion) {
         std::fprintf(stderr,
                      "map_io: '%s' 是 format_version=%llu，本引擎只读 %llu。"
-                     "v3 地图请先跑 `mapconv --upgrade <v3_csv_dir> <v4_csv_dir>`\n",
+                     "v3 作者源请先跑 `mapconv --upgrade <v3_csv_dir> <v4_csv_dir>`；"
+                     "旧版 v4（format_version 4）重新跑一次 mapconv 即可\n",
                      path.c_str(), static_cast<unsigned long long>(version),
                      static_cast<unsigned long long>(kMapFormatVersion));
         return MapData{};
@@ -535,20 +548,27 @@ MapData LoadMapFromFile(const std::string& path) {
     kvrec::KeyValueRecord markings;
     if (parsed->get("markings", markings)) {
         std::string blob;
-        std::vector<std::uint32_t> kind;
-        std::vector<float> start, end, p0, p1;
+        std::vector<std::uint32_t> corridor, kind, material, material2;
+        std::vector<float> u0, u1, lateral0, lateral1;
+        if (markings.get("corridor", blob)) corridor = BlobToU32s(blob);
+        if (markings.get("u0", blob)) u0 = BlobToFloats(blob);
+        if (markings.get("u1", blob)) u1 = BlobToFloats(blob);
         if (markings.get("kind", blob)) kind = BlobToU32s(blob);
-        if (markings.get("start", blob)) start = BlobToFloats(blob);
-        if (markings.get("end", blob)) end = BlobToFloats(blob);
-        if (markings.get("p0", blob)) p0 = BlobToFloats(blob);
-        if (markings.get("p1", blob)) p1 = BlobToFloats(blob);
-        for (size_t k = 0; k < start.size(); ++k) {
-            Marking m;
+        if (markings.get("lateral0", blob)) lateral0 = BlobToFloats(blob);
+        if (markings.get("lateral1", blob)) lateral1 = BlobToFloats(blob);
+        if (markings.get("material", blob)) material = BlobToU32s(blob);
+        if (markings.get("material2", blob)) material2 = BlobToU32s(blob);
+        for (size_t k = 0; k < u0.size(); ++k) {
+            MarkingSegment m;
+            m.corridor = static_cast<int>(U32At(corridor, k, 0));
+            m.u0 = u0[k];
+            m.u1 = k < u1.size() ? u1[k] : u0[k];
             m.kind = static_cast<MarkingKind>(U32At(kind, k, 0));
-            m.startFrac = start[k];
-            m.endFrac = k < end.size() ? end[k] : start[k];
-            m.param0 = k < p0.size() ? p0[k] : 0.f;
-            m.param1 = k < p1.size() ? p1[k] : 0.f;
+            m.lateral0 = k < lateral0.size() ? lateral0[k] : 0.f;
+            m.lateral1 = k < lateral1.size() ? lateral1[k] : 0.f;
+            m.material = static_cast<int>(U32At(material, k, 0));
+            const std::uint32_t m2 = U32At(material2, k, 0xFFFFFFFFu);
+            m.material2 = m2 == 0xFFFFFFFFu ? -1 : static_cast<int>(m2);
             map.markings.push_back(m);
         }
     }

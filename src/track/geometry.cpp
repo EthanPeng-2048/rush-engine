@@ -10,8 +10,8 @@ module rush.engine.track;
 // 渲染网格构建器。每个构建器只做一件事，并且只从**同一个横断面**取几何：
 //   strips   —— 带表切出的格（沥青/标线/路缘/缓冲同一个机制）
 //   barriers —— 墙要素表（WallStrip），竖直挤出
-//   markings —— 起跑格 / DRS 线 / 分段线
-//   terrain  —— 高度柱 + 走廊剖面薄壳
+//   markings —— 标线要素表（MarkingStrip），贴在剖面上（V4-P2）
+//   terrain  —— 表面函数的外延（V4-P2：解析外延 -> 作者地形）
 //   props    —— 程序化树 与 内嵌网格原型
 // 墙不再是剖面里的一段，所以"墙被横向插值拖到路面上"不可能发生（v4 §4.3）。
 
@@ -183,52 +183,79 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     upload(strips, kInvalidTexture);
     upload(barriers, kInvalidTexture);
 
-    // ---------------- 标线 ----------------
+    // ---------------- 标线（要素表，V4-P2） ----------------
+    // 高度读同一个 BandsAt：倾角/路拱下标线贴在它所在的那块表面上。v3 是沿
+    // sample.right 一横 + kUp*0.02，8° 倾角里线两端高差 2 m 以上，整条线悬空。
     {
         MeshChunker markings(kMaxVerts);
-        const TrackCorridor& c = Main();
-        for (const Marking& m : map.markings) {
-            if (c.samples.empty()) break;
-            const float distance = Clampf(m.startFrac, 0.f, 1.f) * c.length;
-            size_t i = 0;
-            float t = 0.f;
-            FindSample(c, distance, i, t);
-            const TrackSample& s = c.samples[i];
-            const float reach = ProfileReach(0, distance);
-
-            if (m.kind == MarkingKind::StartFinish) {
-                const float halfWidth = Clampf(m.param0, 1.f, 2.f * reach) * 0.5f;
-                const float halfLength = std::max(m.param1, 0.1f) * 0.5f;
-                const int cells = std::max(1, static_cast<int>(std::lround(2.f * halfWidth / 0.55f)));
-                const float cellWidth = 2.f * halfWidth / static_cast<float>(cells);
-                for (int k = 0; k < cells; ++k) {
-                    const float l0 = -halfWidth + static_cast<float>(k) * cellWidth;
-                    const float l1 = l0 + cellWidth;
-                    const Color color =
-                        (k % 2 == 0) ? Color::White() : Color{0.10f, 0.10f, 0.10f, 1.f};
-                    PushQuad(markings, s.position + s.right * l0 - s.forward * halfLength + kUp * 0.02f,
-                             s.position + s.right * l1 - s.forward * halfLength + kUp * 0.02f,
-                             s.position + s.right * l0 + s.forward * halfLength + kUp * 0.02f,
-                             s.position + s.right * l1 + s.forward * halfLength + kUp * 0.02f, kUp,
-                             color, 0.f, 1.f, 0.f, 1.f);
+        for (const MarkingStrip& strip : markingStrips_) {
+            const int ci = strip.corridor;
+            const TrackCorridor& c = corridors_[static_cast<size_t>(ci)];
+            const size_t n = c.samples.size();
+            // 要素有精确的起止：条带只给出"涉及哪几段"，两端的段要按弧长裁一刀。
+            // 不裁的话 1.2 m 的起跑格会整整占掉一段（4 m），线宽跟着采样密度跑。
+            const float dStart = strip.u0 * c.length;
+            const float dEnd = strip.u1 * c.length;
+            for (size_t k = strip.firstSegment; k <= strip.lastSegment && k < n; ++k) {
+                size_t j = k + 1;
+                if (j >= n) {
+                    if (!c.closed) break;
+                    j = 0;
                 }
-            } else {
-                const float halfLength = std::max(m.param1, 0.05f) * 0.5f;
-                const float l0 = m.param0 - reach;
-                const float l1 = m.param0 + reach;
-                PushQuad(markings, s.position + s.right * l0 - s.forward * halfLength + kUp * 0.02f,
-                         s.position + s.right * l1 - s.forward * halfLength + kUp * 0.02f,
-                         s.position + s.right * l0 + s.forward * halfLength + kUp * 0.02f,
-                         s.position + s.right * l1 + s.forward * halfLength + kUp * 0.02f, kUp,
-                         Color::White(), 0.f, 1.f, 0.f, 1.f);
+                const float dk = c.samples[k].distance;
+                const float dj = (j == 0) ? c.length : c.samples[j].distance;
+                const float span = dj - dk;
+                if (!(span > 1e-4f)) continue;
+                const float s0 = std::max(dk, dStart);
+                const float s1 = std::min(dj, dEnd);
+                if (!(s1 > s0)) continue;
+                const float t0 = (s0 - dk) / span;
+                const float t1 = (s1 - dk) / span;
+                const CrossProfile a = BandsAt(ci, s0);
+                const CrossProfile b = BandsAt(ci, s1);
+                if (!a.valid || !b.valid) continue;
+                // 段内按 t 插出中线点与右向（与 PositionAt 同一套线性插值），
+                // 两端才是要素真正的起止，而不是样品位置。
+                auto at = [&](float t, float lateral, float dh) {
+                    const Vec3 p = c.samples[k].position +
+                                   (c.samples[j].position - c.samples[k].position) * t;
+                    const Vec3 r = c.samples[k].right +
+                                   (c.samples[j].right - c.samples[k].right) * t;
+                    return p + r * lateral + kUp * dh;
+                };
+                int cells = 1;
+                if (strip.kind == MarkingKind::Checker) {
+                    cells = std::max(1, static_cast<int>(std::lround(
+                                            (strip.lateral1 - strip.lateral0) / 0.55f)));
+                }
+                const float cellW = (strip.lateral1 - strip.lateral0) / static_cast<float>(cells);
+                for (int q = 0; q < cells; ++q) {
+                    const float l0 = strip.lateral0 + cellW * static_cast<float>(q);
+                    const float l1 = l0 + cellW;
+                    const int matIndex = (q % 2 == 0) ? strip.material : strip.material2;
+                    if (matIndex < 0 || static_cast<size_t>(matIndex) >= materials_.size()) {
+                        continue;
+                    }
+                    const Color color =
+                        MaterialColor(materials_[static_cast<size_t>(matIndex)], 0.f);
+                    const Vec3 lift = kUp * 0.02f;
+                    PushQuad(markings, at(t0, l0, SampleCrossProfile(a, l0).dh) + lift,
+                             at(t0, l1, SampleCrossProfile(a, l1).dh) + lift,
+                             at(t1, l0, SampleCrossProfile(b, l0).dh) + lift,
+                             at(t1, l1, SampleCrossProfile(b, l1).dh) + lift, kUp, color, 0.f,
+                             1.f, s0, s1);
+                }
             }
         }
         upload(markings, kInvalidTexture);
     }
 
-    // ---------------- 地形 ----------------
+    // ---------------- 地形（表面函数的外延，V4-P2） ----------------
+    // 高度来自 TerrainHeightAt（= SurfacePointAt 的网格版），门禁读同一份。
+    // 颜色也来自同一个函数：平台外延那一段用该侧最外带的材质（砂石/草地），
+    // 越远越交给远景地形色（terrain.csv 只是看的东西，没有材质语义）。
     if (hasGrid) {
-        const Color grass{0.20f, 0.42f, 0.20f, 1.f};
+        const Color scenery{0.20f, 0.42f, 0.20f, 1.f};
         MeshChunker terrain(kMaxVerts);
         const float step = kTerrainMeshStep;
         const float minX = map.gridX.front(), maxX = map.gridX.back();
@@ -245,9 +272,23 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         }
         for (size_t r = 0; r + 1 < rows; ++r) {
             for (size_t col = 0; col + 1 < cols; ++col) {
-                PushQuad(terrain, verts[r * cols + col], verts[r * cols + col + 1],
-                         verts[(r + 1) * cols + col], verts[(r + 1) * cols + col + 1], kUp, grass,
-                         0.f, 1.f, 0.f, 1.f);
+                const Vec3& v00 = verts[r * cols + col];
+                const Vec3& v01 = verts[r * cols + col + 1];
+                const Vec3& v10 = verts[(r + 1) * cols + col];
+                const Vec3& v11 = verts[(r + 1) * cols + col + 1];
+                const SurfacePoint sp = SurfacePointAt(
+                    Vec3{0.25f * (v00.x + v01.x + v10.x + v11.x), 0.f,
+                         0.25f * (v00.z + v01.z + v10.z + v11.z)},
+                    -1);
+                Color color = scenery;
+                if (!sp.onProfile && sp.material >= 0 &&
+                    static_cast<size_t>(sp.material) < materials_.size()) {
+                    const Color apron = MaterialColor(materials_[static_cast<size_t>(sp.material)], 0.f);
+                    const float t = sp.blendT;
+                    color = Color{Lerp(apron.r, scenery.r, t), Lerp(apron.g, scenery.g, t),
+                                  Lerp(apron.b, scenery.b, t), 1.f};
+                }
+                PushQuad(terrain, v00, v01, v10, v11, kUp, color, 0.f, 1.f, 0.f, 1.f);
             }
         }
         upload(terrain, kInvalidTexture);

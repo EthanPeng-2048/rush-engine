@@ -105,6 +105,35 @@ struct WallStrip {
     int wall = -1;            // 来自 map.walls 的下标（门禁要按要素核对有没有丢段）
 };
 
+// 标线要素展开成"逐段"的条带（V4-P2）：与墙同一套归属规则（段中点落在谁的
+// 区间里），横向范围以米给出、读同一个 CrossProfile 求高度。所以标线永远贴在
+// 它所在的那块表面上——倾角/路拱下不会悬空（v3 的 DrsLine 是拿 sample.right
+// 直接横过去的，8° 倾角里两端高差 2 m 以上）。
+struct MarkingStrip {
+    int corridor = 0;
+    MarkingKind kind = MarkingKind::Solid;
+    int material = 0;
+    int material2 = -1;
+    float u0 = 0.f, u1 = 0.f;               // 要素的精确区间（网格按弧长裁两端）
+    float lateral0 = 0.f, lateral1 = 0.f;   // 已钳到该段剖面的横向范围内
+    size_t firstSegment = 0;
+    size_t lastSegment = 0;                 // 含
+    int marking = -1;                       // 来自 map.markings 的下标
+};
+
+// 整张地图的**唯一表面函数**（V4-P2，docs/track-v4.md §4.4）：剖面以内取剖面，
+// 剖面外沿之外取剖面的解析外延（继续最外带的坡度），再按 params.blend 过渡到
+// 作者地形。网格、道具落点、查询面都读它，所以"地形压在路面上"在结构上不可能。
+struct SurfacePoint {
+    float height = 0.f;       // 世界高度
+    int material = 0;         // 材质索引（剖面外 = 该侧最外带的材质）
+    int corridor = -1;        // 覆盖该点的走廊（-1 = 只有作者地形）
+    float lateral = 0.f;      // 相对中线的横向偏移（剖面内已钳到范围内）
+    float blendT = 0.f;       // 剖面外：0 = 还是路面外延，1 = 完全是作者地形
+    bool onProfile = false;   // true = 落在某条走廊的剖面范围内
+};
+
+
 // 作者折点的弧长比例（0..1）：剖面关键帧的 u 与它必须是同一个数，否则作者把
 // 关键帧写在"第 12 个折点"上，运行时却落在别处。Resample 与 mapconv --upgrade
 // 都调这一个函数。
@@ -113,6 +142,12 @@ std::vector<float> KnotFractions(const Corridor& corridor);
 // 地形网格步长（米）。构建器与"地形会不会压到路面上"的门禁读同一个数——
 // 顶点都压在剖面之下不代表三角形也一样，格子越粗直边越容易切进路面。
 constexpr float kTerrainMeshStep = 10.f;
+
+// 平台外沿之外，地面比"解析外延"再低这么多。2 cm 不是审美：网格的直边跨在
+// 外沿上时插值出来的三角形会以毫米级顶到路面（实测 2 mm / 3 个采样点），留
+// 2 cm 就再也碰不到。P0 这里是 20 cm（薄壳一路铺到外沿），那正是"草地比路肩
+// 外沿低一截"的来源。门禁的允许落差也读它。
+constexpr float kTerrainApronDroop = 0.02f;
 
 // ---- 细分与静态体预算（V4-P1，docs/track-v4.md §4.2）------------------------
 //
@@ -221,8 +256,11 @@ public:
     float ProjectDistance(int corridorId, const Vec3& pos, float hint = -1.f) const;
     bool InZone(ZoneKind kind, float distance, int corridorId = 0) const;
     ProfileHit ProfileAt(int corridorId, float distance, float lateral) const;
-    // 命中点的材质索引；-1 = 不在任何走廊的剖面范围内。
-    int SurfaceAt(const Vec3& worldPos, int corridorId = 0) const;
+    // 整张地图唯一的表面函数：剖面内给剖面，剖面外给解析外延 + 作者地形。
+    // corridorId < 0 时按"与该层剖面高度的差最小"选层（多层道路），找不到覆盖
+    // 它的剖面就退到地形（此时 corridor = -1、onProfile = false，仍然有答案）。
+    // L3 的落点/判罚、道具落点、地形网格与门禁都读这一个函数。
+    SurfacePoint SurfacePointAt(const Vec3& worldPos, int corridorId = -1) const;
     // 点落在哪个走廊上（主赛道 0 / pit lane 1 / 桥上桥下…）。多层道路靠"与
     // 该层剖面表面的高度差最小"区分；返回 -1 = 不在任何走廊剖面范围内。
     int CorridorIdAt(const Vec3& worldPos, float maxVerticalError = 2.0f) const;
@@ -232,6 +270,10 @@ public:
     // 墙/护栏：要素表按走廊弧长展开成逐样品的条带，越界或空区间返回空。
     const std::vector<WallStrip>& Walls() const { return wallStrips_; }
 
+    // 标线：同一套要素展开（V4-P2）。网格与门禁读同一份，所以"标线贴在表面上"
+    // 有一个地方能断言。
+    const std::vector<MarkingStrip>& Markings() const { return markingStrips_; }
+
     // 细分格：网格与碰撞的**唯一**几何来源（v4 §4.2 的"一次求值、两边消费"）。
     // 每格已经被切到 |出平面扭转| ≤ kChordError，所以两个构建器都不再自己做
     // 细分——"两套细分规则必须一致"这条最易破的约定也就不存在了。
@@ -239,9 +281,11 @@ public:
     // 合并出来的静态体清单（门禁数预算；墙的块 band = -1）。
     const std::vector<SlabRun>& Slabs() const { return slabRuns_; }
 
-    // 地形在 (x,z) 的构建高度：走廊剖面**底下**一层薄壳，随横向距离向外平滑过渡
-    // 到作者地形。渲染构建器与门禁读同一份——"地形压在路面上"这类问题只能在这里
-    // 断言，看网格是看不出来的。
+    // 地形网格在 (x,z) 的高度（V4-P2：SurfacePointAt 的网格版）。
+    //   - 平台以内：表面函数 - kTerrainShell（网格要在路面底下，别和路面抢 z）
+    //   - 平台之外：表面函数本身（= 解析外延 + 作者地形），所以草地与路肩外沿
+    //     齐平，不再有那一圈 20 cm 的台阶
+    // 渲染构建器与门禁读同一份——"地形压在路面上"这类问题只能在这里断言。
     float TerrainHeightAt(float x, float z) const;
 
     void Render(IRenderer& renderer) const;
@@ -257,6 +301,7 @@ private:
     void BuildCollision(const MapData& map, IPhysicsWorld& world);
     void BuildGeometry(const MapData& map, IRenderer& renderer);
     void ExpandWalls(const MapData& map);
+    void ExpandMarkings(const MapData& map);
     void FindSample(const TrackCorridor& c, float distance, size_t& index, float& t) const;
     const TrackCorridor& Main() const;
 
@@ -264,13 +309,21 @@ private:
     struct TerrainRef {
         Vec3 position;
         Vec3 right;
+        Vec3 forward;              // 水平切线：判断"这个样品是否贴着这条边"
+        float cover = 6.f;         // 该样品能代表这条边的纵向半径（≈ 2 × 样品间距）
         float reach = 0.f;
         float blend = 30.f;        // 该样品与远景地形的过渡长度
-        // 该样品横断面的**最低点**（相对中线）。地形基准用它，不用"该横向偏移处
-        // 的高度"：后者在路缘台阶、缓冲带坡度变化处有折点，10 m 网格的直边会从
-        // 折点上方切进路面（真机上就是"弯道外侧草地浮在路肩上"）。最低点沿 u 是
-        // 连续的，横向是常数，格子的直边永远压不出路面。
+        // 该样品横断面的**最低点**（相对中线）。平台以内（网格在路面底下那层）
+        // 用它：路缘台阶、缓冲带坡度变化都是折点，用"该横向偏移处的高度"时
+        // 10 m 网格的直边会从折点上方切进路面（真机：弯道外侧草地浮在路肩上，
+        // 实测冒头 0.22 m）。最低点横向是常数、沿 u 连续，直边压不出路面。
         float lowDh = 0.f;
+        // 平台外沿（左右各一个）的横向位置与外延坡度：V4-P2 的"地形 = 表面函数
+        // 的外延"全靠这三个量。坡度取最外带自身的坡度（缓冲带本来就往下走），
+        // 所以地面出了平台就顺着路肩的坡继续，不是突然变水平。
+        float edgeLat[2] = {0.f, 0.f};
+        float edgeDh[2] = {0.f, 0.f};
+        float slope[2] = {0.f, 0.f};
         int corridor = 0;
     };
 
@@ -278,10 +331,22 @@ private:
     float GridHeightAt(float x, float z) const;
     bool hasGrid() const { return gridX_.size() >= 2 && gridZ_.size() >= 2; }
 
+    // (x,z) 落在哪个样品的哪一侧、外边多少米。TerrainHeightAt 与 SurfacePointAt
+    // 共用它——两处各写一套"最近样品"算法，才会有"门禁量的是 A、网格画的是 B"。
+    struct GroundLoc {
+        const TerrainRef* ref = nullptr;
+        float lateral = 0.f;
+    };
+    GroundLoc LocateGround(float x, float z) const;
+    // 平台外沿之外的解析外延（相对中线的高差）。坡度向上时钳平：地面不会从
+    // 路肩外侧长起来。
+    float ApronDh(const TerrainRef& r, bool leftSide, float lateralAbs) const;
+
     std::vector<TrackCorridor> corridors_;
     std::vector<BandDef> bands_;
     std::vector<Material> materials_;
     std::vector<WallStrip> wallStrips_;
+    std::vector<MarkingStrip> markingStrips_;
     std::vector<TrackCell> cells_;
     std::vector<SlabRun> slabRuns_;
     std::vector<BodyHandle> bodyHandles_;

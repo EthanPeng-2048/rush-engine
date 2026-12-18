@@ -315,16 +315,25 @@ struct WallSegment {
     int material = 0;
 };
 
-enum class MarkingKind : int {
-    StartFinish = 0,   // param0 = 宽（米）, param1 = 长（米）
-    DrsLine = 1,       // param0 = 横向中心偏移, param1 = 线宽
-    SectorLine = 2,    // param0 = 横向中心偏移, param1 = 线宽
+// 标线也是**要素**（docs/track-v4.md §4.3）：走廊上的弧长区间 + 横向范围 + 材质。
+// v3 的 Marking 是"主走廊上的一个比例点 + 宽/长两个参数"，于是三件事只能靠人记：
+//   - 只能落在主走廊上（pit 入口线画不出来）；
+//   - 画的时候沿 sample.right 一横，倾角/路拱下整条线悬在路面上方（v3 的
+//     DrsLine 直接把"横向中心偏移"当半宽用，宽度跟着剖面走）；
+//   - "多宽"和"哪两条带之间"没有关系，作者改半宽要顺手改标线。
+// 要素表读的是同一个 CrossProfile，所以标线永远贴在它所在的那块表面上。
+enum class MarkingKind : uint8_t {
+    Solid = 0,     // 单色横带（DRS 线 / 分区线 / pit 入口线）
+    Checker = 1,   // 起跑格：横向按格交替 material / material2
 };
 
-struct Marking {
-    MarkingKind kind = MarkingKind::StartFinish;
-    float startFrac = 0.f, endFrac = 0.f;
-    float param0 = 0.f, param1 = 0.f;
+struct MarkingSegment {
+    int corridor = 0;
+    float u0 = 0.f, u1 = 0.f;              // 归一化弧长区间，u1 > u0（不跨收尾段）
+    MarkingKind kind = MarkingKind::Solid;
+    float lateral0 = 0.f, lateral1 = 0.f;  // 横向范围（米，相对中线），lateral1 > lateral0
+    int material = 0;
+    int material2 = -1;                    // Checker 的第二色；-1 = 与 material 同色
 };
 
 // 整数中心的轴对齐盒，供 props 持久化碰撞用（运行时见 §12：只存不建）。
@@ -404,7 +413,7 @@ struct MapData {
     std::vector<BandDef> bands;
     std::vector<Corridor> corridors;      // [0] = 主赛道
     std::vector<WallSegment> walls;       // 要素表：墙/护栏
-    std::vector<Marking> markings;
+    std::vector<MarkingSegment> markings; // 要素表：标线（v4 P2：与墙同一套区间语义）
     std::vector<PropProto> propProtos;
     std::vector<PropInstance> props;
     Environment environment;

@@ -35,6 +35,12 @@ std::vector<Material> DefaultMaterials() {
         // 6 wall：8 m 一块的板块色差（与路肩同一个交替机制），近看能读出分块
         {"wall", 0.55f, 0.12f, {0.75f, 0.76f, 0.78f, 1.f}, {0.63f, 0.64f, 0.67f, 1.f}, 8.f,
          SurfaceClass::Wall},
+        // 7 marking：起跑格 / DRS 线 / 分区线的白（标线是要素，不是带）
+        {"marking", 0.95f, 0.f, {0.93f, 0.93f, 0.93f, 1.f}, {0.93f, 0.93f, 0.93f, 1.f}, 0.f,
+         SurfaceClass::Road},
+        // 8 marking_dark：格子棋盘格的另一色
+        {"marking_dark", 0.95f, 0.f, {0.10f, 0.10f, 0.11f, 1.f}, {0.10f, 0.10f, 0.11f, 1.f},
+         0.f, SurfaceClass::Road},
     };
 }
 
@@ -217,16 +223,38 @@ bool ValidateMap(const MapData& map, std::string& why) {
         }
     }
 
+    // ---- 标线要素表（v4 P2：与墙同一套区间语义）----
     for (size_t mi = 0; mi < map.markings.size(); ++mi) {
-        const Marking& m = map.markings[mi];
+        const MarkingSegment& m = map.markings[mi];
         const std::string tag = "markings[" + std::to_string(mi) + "]";
-        if (m.startFrac < 0.f || m.endFrac > 1.f || m.endFrac < m.startFrac) {
-            why = tag + ": 比例越界或倒置";
+        if (m.corridor < 0 || static_cast<size_t>(m.corridor) >= map.corridors.size()) {
+            why = tag + ": 走廊索引越界";
+            return false;
+        }
+        // 不跨收尾段：跨起点的标线要写成 [0,u1] 与 [u0,1] 两行（与墙同一条规则）。
+        if (!(m.u0 >= 0.f) || !(m.u1 <= 1.f) || !(m.u1 > m.u0)) {
+            why = tag + ": u 区间越界或倒置（不跨收尾段）";
+            return false;
+        }
+        if (!(m.lateral1 > m.lateral0)) {
+            why = tag + ": 横向范围倒置或为空";
+            return false;
+        }
+        if (std::fabs(m.lateral0) > 200.f || std::fabs(m.lateral1) > 200.f) {
+            why = tag + ": 横向范围越界（|lateral| ≤ 200 m）";
             return false;
         }
         const int kind = static_cast<int>(m.kind);
-        if (kind < 0 || kind > static_cast<int>(MarkingKind::SectorLine)) {
+        if (kind < 0 || kind > static_cast<int>(MarkingKind::Checker)) {
             why = tag + ": 未知 kind " + std::to_string(kind);
+            return false;
+        }
+        if (m.material < 0 || static_cast<size_t>(m.material) >= mats.size()) {
+            why = tag + ": 材质索引越界";
+            return false;
+        }
+        if (m.material2 >= 0 && static_cast<size_t>(m.material2) >= mats.size()) {
+            why = tag + ": material2 索引越界";
             return false;
         }
     }
