@@ -156,7 +156,7 @@ inline float Signf(float v) { return v >= 0.f ? 1.f : -1.f; }
 
 
 
-// ---- 表面与断面（docs/track-v3.md §3）----------------------------------
+// ---- 表面与断面（docs/track-v4.md §4）----------------------------------
 // 材质是表面语义的唯一真源：物理摩擦、渲染颜色、L3 判罚都读同一处。
 // SurfaceClass 是物理行为类（碰撞语义），SurfaceType 在 rush.engine.physics
 // 里就是它的别名 —— 一个枚举一处定义。
@@ -179,26 +179,92 @@ struct Material {
     SurfaceClass surface = SurfaceClass::Road;
 };
 
-// 断面折线的一个折点：横向偏移 / 相对中线高差 / 材质。路拱、抬高的路缘、
-// 沥青缓冲、堤坡是同一个机制，左右不对称天然成立。
-struct ProfilePoint {
-    // 米，中线为 0。正方向 = Cross(up, forward)（航向 +90° 偏航方向）：车头朝 +Z
-    // 时 +lateral 指向 +X，也就是车手的左手侧。左右不对称的作者源（缓冲/堤坡）
-    // 靠这个方向定侧，方向搞反整条赛道会镜像。
-    float lateral = 0.f;
-    float dh = 0.f;        // 米，相对中线平面（负 = 下沉）
-    int material = 0;      // Material 索引
+// ---- 横向带：固定拓扑（docs/track-v4.md §4.1）--------------------------
+// 带表的顺序与数量是契约，作者只能改带的**宽度**，不能改顺序、不能增删。
+// v3 的"具名断面折线 + 逐折点引用 + 归一化横向插值"因此被整条删掉：
+// 两条剖面的拓扑不同 → 带被拖到别处（护栏横穿路面）这类事在结构上不存在。
+//
+// 横向正方向 = Cross(up, forward)：车头朝 +Z 时 +lateral 指向 +X，也就是车手
+// 的左手侧。左右不对称（缓冲/堤坡）靠这个定侧，方向搞反整条赛道会镜像。
+enum class BandKind : uint8_t {
+    Runoff = 0,   // 缓冲带（沥青/草地/砂石都由材质表说，不在这里分）
+    Kerb = 1,
+    Line = 2,
+    Asphalt = 3,
 };
 
-struct CrossSection {
-    std::string name;
-    std::vector<ProfilePoint> points;   // 按 lateral 升序，点数 ≥ 2
+// 9 带（左外 → 右外）：runoff | runoff | kerb | line | asphalt | line | kerb | runoff | runoff
+constexpr int kBandCount = 9;
+// 10 个带边界之外再加中线的沥青折点（路拱/倾角在这里换向），共 11 个边界。
+constexpr int kBandBoundaryCount = 11;
+// 网格与碰撞的四边形数：11 个边界切出 10 格。
+constexpr int kBandQuadCount = kBandBoundaryCount - 1;
+
+struct BandDef {
+    BandKind kind = BandKind::Runoff;
+    int material = 0;     // Material 索引
 };
 
-// 走廊样品。distance 不入盘 —— 采样时由弧长求出，避免派生数据成为第二份真源。
-struct CorridorSample {
+// 默认带表（作者源没写 bands.csv 时用它）。材质按内置材质表的下标。
+const std::vector<BandDef>& DefaultBands();
+
+// ---- 参数场：弧长 → 剖面参数（连续，插值是契约的一部分）----------------
+// 字段顺序即 .rushmap 里的 blob 顺序（docs/track-v4.md §4.5），改动要升
+// format_version。单位：米 / 度；倾角正数 = +lateral 侧下沉。
+struct ProfileParams {
+    float halfWidthL = 8.f;    // 沥青半宽（左）
+    float halfWidthR = 8.f;    // 沥青半宽（右）
+    float lineWidth = 0.25f;   // 边线宽（两侧同宽：线是画上去的，不随位置变）
+    float camber = 0.10f;      // 路拱：中线到沥青边的高差
+    float bankDeg = 0.f;       // 倾角
+    float kerbWidth = 0.f;
+    float kerbRise = 0.f;      // 路缘石相对平台平面抬高
+    float runoffInnerL = 0.f;  // 左内侧缓冲宽（贴路缘）
+    float runoffInnerR = 0.f;
+    float runoffOuterL = 0.f;  // 左外侧缓冲宽（贴地形）
+    float runoffOuterR = 0.f;
+    // 每条缓冲带各自的下沉量：真实赛道里"草坡缓、砂石陡"是常态，一个总落差
+    // 表达不了两段不同的坡（v3 的测试赛道里砂石段有 19% 的坡）。
+    float runoffDropInL = 0.f;   // 左内侧缓冲的落差
+    float runoffDropInR = 0.f;
+    float runoffDropOutL = 0.f;  // 左外侧缓冲的落差
+    float runoffDropOutR = 0.f;
+    float blend = 30.f;        // 与远景地形的过渡长度（米），替代 v3 的魔法常数
+};
+constexpr int kProfileParamCount = 16;
+
+// 一个横断面：带边界与相对中线的高差。网格与碰撞都只从这里取几何。
+struct CrossProfile {
+    float lateral[kBandBoundaryCount] = {};   // 严格升序
+    float dh[kBandBoundaryCount] = {};        // 相对中线平面（负 = 下沉）
+    int material[kBandCount] = {};            // 带表材质
+    bool valid = false;
+};
+
+// 参数 + 带表 → 横断面。v4 的唯一几何生成函数：网格、碰撞、查询、地形都走它。
+CrossProfile EvaluateProfile(const ProfileParams& p, const std::vector<BandDef>& bands);
+
+// 横断面上某个横向偏移处的取值（越界钳到端点，inside=false）。
+struct ProfileValue {
+    float dh = 0.f;          // 相对中线的高差
+    int material = 0;        // 该格所属带的材质
+    float lateral = 0.f;     // 钳到剖面范围内的横向偏移
+    bool inside = false;
+};
+ProfileValue SampleCrossProfile(const CrossProfile& profile, float lateral);
+
+// 第 quad 格（0..kBandQuadCount-1）属于哪条带（沥青被中线切成两格）。
+int ProfileQuadBand(int quad);
+
+// 剖面关键帧：u = 归一化弧长；相邻关键帧之间逐参数 smoothstep。
+struct ProfileKey {
+    float u = 0.f;
+    ProfileParams params;
+};
+
+// 走廊控制点：稀疏折点，v4 不逐点引用剖面（剖面是 u 的函数）。
+struct CorridorPoint {
     Vec3 position;
-    int section = 0;       // CrossSection 索引；相邻样品不同 → 过渡插值（§4.3）
 };
 
 enum class ZoneKind : int {
@@ -214,12 +280,39 @@ struct Zone {
 };
 
 // 走廊：主赛道 / pit lane。open 走廊（pit）不首尾相连。
+// 剖面不再挂在折点上：它是 u 的连续函数（profile 关键帧），所以"某两个样品
+// 带不同的剖面"这件事不存在，收尾段也就没有台阶（v4 修掉的真机症状之二）。
 struct Corridor {
     std::string name;
-    std::vector<CorridorSample> samples;
+    std::vector<CorridorPoint> points;   // 控制点，≥3
+    std::vector<ProfileKey> profile;     // 关键帧，按 u 升序，≥1
     std::vector<Zone> zones;
     bool closed = true;
     bool terrainBlend = true;   // false = 不参与地形混合（上跨桥/隧道）
+};
+
+// 弧长比例处的剖面参数。closed 走廊在首尾之间**循环**插值（0 与 1 是同一个
+// 断面），open 走廊两端钳住——这是发车线折痕的根治点。
+ProfileParams ParamsAtFraction(const Corridor& corridor, float u);
+
+// 墙/护栏的侧别。both = 两侧各一道（同一个要素展开成两道）。
+enum class WallSide : uint8_t {
+    Left = 0,
+    Right = 1,
+    Both = 2,
+};
+
+// 墙/护栏是一个**要素**：有起止的区间 + 侧别 + 位置。它不在剖面里，所以
+// 不可能被"横向插值"拖到路面上（v4 修掉的真机症状之一）。
+// offset = 该侧平台外沿之外的额外偏移（米）；墙从内壁向外长 thickness。
+struct WallSegment {
+    int corridor = 0;
+    float u0 = 0.f, u1 = 0.f;   // 归一化弧长区间
+    WallSide side = WallSide::Both;
+    float offset = 0.f;
+    float height = 1.1f;
+    float thickness = 0.6f;
+    int material = 0;
 };
 
 enum class MarkingKind : int {
@@ -298,17 +391,19 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> values_;
 };
 
-// Data-driven map loaded from a .rushmap file (KVRec, format_version 3).
+// Data-driven map loaded from a .rushmap file (KVRec, format_version 4).
 // Authoring goes CSV -> tools/mapconv -> <name>.rushmap; runtime only reads
 // the binary form.
 struct MapData {
     std::string name;
 
-    // --- v3（docs/track-v3.md）：剖面 + 材质 + 走廊 + props + 环境 ---
+    // --- v4（docs/track-v4.md §4）：材质 + 带表 + 走廊（参数场）+ 墙要素 + props ---
     // 空 materials = 用内置缺省表（DefaultMaterials 的顺序即索引）。
     std::vector<Material> materials;
-    std::vector<CrossSection> sections;
-    std::vector<Corridor> corridors;   // [0] = 主赛道
+    // 空 bands = 用 DefaultBands()。带表的顺序/数量是全地图的拓扑契约。
+    std::vector<BandDef> bands;
+    std::vector<Corridor> corridors;      // [0] = 主赛道
+    std::vector<WallSegment> walls;       // 要素表：墙/护栏
     std::vector<Marking> markings;
     std::vector<PropProto> propProtos;
     std::vector<PropInstance> props;
@@ -332,12 +427,16 @@ std::vector<Material> DefaultMaterials();
 // 材质表访问：map.materials 为空时返回 DefaultMaterials() 的副本引用。
 const std::vector<Material>& MaterialTable(const MapData& map);
 
-// 结构校验（作者源与写入前的统一门禁）：材质索引/剖面折点顺序/引用/语义区
-// 越界。false 时 why 给出第一条错误。
+// 带表访问：map.bands 为空时返回 DefaultBands()。
+const std::vector<BandDef>& BandTable(const MapData& map);
+
+// 结构校验（作者源与写入前的统一门禁）：材质索引/带表拓扑/参数范围/关键帧
+// 顺序/墙要素/语义区越界。false 时 why 给出第一条错误。
 bool ValidateMap(const MapData& map, std::string& why);
 
 // Load mapsRoot/<name>.rushmap (optional .rushmap suffix on name tolerated).
-// Missing/corrupt file or corridors[0] with < 3 samples => ok=false.
+// Missing/corrupt file or corridors[0] with < 3 control points => ok=false.
+// format_version != 4 直接拒绝（v3 文件请先跑 `mapconv --upgrade`）。
 MapData LoadMapData(const std::string& mapsRoot, const std::string& name);
 
 // Map basenames under mapsRoot (*.rushmap). Empty on failure.
@@ -350,9 +449,10 @@ bool SaveMapData(const std::string& mapsRoot, const std::string& name, const Map
 MapData LoadMapFromFile(const std::string& path);
 bool SaveMapToFile(const std::string& path, const MapData& map);
 
-// Authoring import: read a v3 CSV map directory (track/sections/materials/
-// markings/props/zones/environment/terrain + props/*.obj). Used by
-// tools/mapconv; runtime game path uses LoadMapData only.
+// Authoring import: read a v4 CSV map directory (centerline/profile/bands/
+// walls/materials/markings/zones/props/environment/terrain + props/*.obj).
+// Used by tools/mapconv; runtime game path uses LoadMapData only. v3 源
+// （track.csv/sections.csv）在这里明确报错并指向 `mapconv --upgrade`。
 MapData LoadMapFromCsvDir(const std::string& dir);
 
 // Authoring import: parse one embedded-mesh prop prototype from an OBJ file

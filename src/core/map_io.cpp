@@ -2,6 +2,7 @@ module;
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -17,7 +18,7 @@ namespace apex {
 
 namespace {
 
-constexpr std::uint64_t kMapFormatVersion = 3;
+constexpr std::uint64_t kMapFormatVersion = 4;
 
 std::uint64_t FloatBits(float f) {
     std::uint32_t bits = 0;
@@ -132,7 +133,7 @@ float MapData::MinTerrainY() const {
 }
 
 bool SaveMapToFile(const std::string& path, const MapData& map) {
-    if (map.corridors.empty() || map.corridors.front().samples.size() < 3) return false;
+    if (map.corridors.empty() || map.corridors.front().points.size() < 3) return false;
 
     kvrec::KeyValueRecord root;
     root.set("format_version", kMapFormatVersion);
@@ -147,9 +148,9 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
         root.set("terrain", terrain);
     }
 
-    // ---- v3：材质 / 剖面 / 走廊 / 标线 / props / 环境（docs/track-v3.md §3）----
-    // 数字列一律走 4 字节 blob（Str 字段），与建筑网格 payload 同一套约定：
-    // UIntArray 每个元素 8 字节，对整表浮点是纯浪费。
+    // ---- v4：材质 / 带表 / 走廊（参数场）/ 墙要素 / 标线 / props / 环境 ----
+    // （docs/track-v4.md §4）数字列一律走 4 字节 blob（Str 字段），与建筑网格
+    // payload 同一套约定：UIntArray 每个元素 8 字节，对整表浮点是纯浪费。
     if (!map.materials.empty()) {
         kvrec::KeyValueRecord materials;
         materials.set("count", static_cast<std::uint64_t>(map.materials.size()));
@@ -169,30 +170,19 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
         root.set("materials", materials);
     }
 
-    if (!map.sections.empty()) {
-        kvrec::KeyValueRecord sections;
-        sections.set("count", static_cast<std::uint64_t>(map.sections.size()));
-        for (size_t i = 0; i < map.sections.size(); ++i) {
-            const CrossSection& s = map.sections[i];
-            std::vector<float> lat, dh;
-            std::vector<std::uint32_t> mat;
-            lat.reserve(s.points.size());
-            dh.reserve(s.points.size());
-            mat.reserve(s.points.size());
-            for (const ProfilePoint& p : s.points) {
-                lat.push_back(p.lateral);
-                dh.push_back(p.dh);
-                mat.push_back(static_cast<std::uint32_t>(p.material));
-            }
-            kvrec::KeyValueRecord rec;
-            rec.set("name", s.name);
-            rec.set("n", static_cast<std::uint64_t>(s.points.size()));
-            rec.set("lat", BlobFromFloats(lat));
-            rec.set("dh", BlobFromFloats(dh));
-            rec.set("mat", BlobFromU32s(mat));
-            sections.set(std::to_string(i), rec);
+    if (!map.bands.empty()) {
+        std::vector<std::uint32_t> kind, mat;
+        kind.reserve(map.bands.size());
+        mat.reserve(map.bands.size());
+        for (const BandDef& b : map.bands) {
+            kind.push_back(static_cast<std::uint32_t>(b.kind));
+            mat.push_back(static_cast<std::uint32_t>(b.material));
         }
-        root.set("sections", sections);
+        kvrec::KeyValueRecord bands;
+        bands.set("count", static_cast<std::uint64_t>(map.bands.size()));
+        bands.set("kind", BlobFromU32s(kind));
+        bands.set("mat", BlobFromU32s(mat));
+        root.set("bands", bands);
     }
 
     if (!map.corridors.empty()) {
@@ -201,26 +191,35 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
         for (size_t i = 0; i < map.corridors.size(); ++i) {
             const Corridor& c = map.corridors[i];
             std::vector<float> sx, sy, sz;
-            std::vector<std::uint32_t> sect;
-            sx.reserve(c.samples.size());
-            sy.reserve(c.samples.size());
-            sz.reserve(c.samples.size());
-            sect.reserve(c.samples.size());
-            for (const CorridorSample& s : c.samples) {
-                sx.push_back(s.position.x);
-                sy.push_back(s.position.y);
-                sz.push_back(s.position.z);
-                sect.push_back(static_cast<std::uint32_t>(s.section));
+            sx.reserve(c.points.size());
+            sy.reserve(c.points.size());
+            sz.reserve(c.points.size());
+            for (const CorridorPoint& p : c.points) {
+                sx.push_back(p.position.x);
+                sy.push_back(p.position.y);
+                sz.push_back(p.position.z);
+            }
+            // 关键帧：u 一列 + 每帧 14 个参数（ProfileParams 的字段顺序即契约）。
+            std::vector<float> profU, profP;
+            profU.reserve(c.profile.size());
+            profP.reserve(c.profile.size() * kProfileParamCount);
+            for (const ProfileKey& key : c.profile) {
+                profU.push_back(key.u);
+                float packed[kProfileParamCount];
+                std::memcpy(packed, &key.params, sizeof(packed));
+                profP.insert(profP.end(), packed, packed + kProfileParamCount);
             }
             kvrec::KeyValueRecord rec;
             rec.set("name", c.name);
             rec.set("closed", static_cast<std::uint64_t>(c.closed ? 1 : 0));
             rec.set("blend", static_cast<std::uint64_t>(c.terrainBlend ? 1 : 0));
-            rec.set("n", static_cast<std::uint64_t>(c.samples.size()));
+            rec.set("n", static_cast<std::uint64_t>(c.points.size()));
             rec.set("sx", BlobFromFloats(sx));
             rec.set("sy", BlobFromFloats(sy));
             rec.set("sz", BlobFromFloats(sz));
-            rec.set("sect", BlobFromU32s(sect));
+            rec.set("prof_n", static_cast<std::uint64_t>(c.profile.size()));
+            rec.set("prof_u", BlobFromFloats(profU));
+            rec.set("prof_p", BlobFromFloats(profP));
             if (!c.zones.empty()) {
                 std::vector<std::uint32_t> kind;
                 std::vector<float> zs, ze;
@@ -241,6 +240,33 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
             corridors.set(std::to_string(i), rec);
         }
         root.set("corridors", corridors);
+    }
+
+    if (!map.walls.empty()) {
+        std::vector<std::uint32_t> corridor, side, material;
+        std::vector<float> u0, u1, offset, height, thickness;
+        corridor.reserve(map.walls.size());
+        for (const WallSegment& w : map.walls) {
+            corridor.push_back(static_cast<std::uint32_t>(w.corridor));
+            u0.push_back(w.u0);
+            u1.push_back(w.u1);
+            side.push_back(static_cast<std::uint32_t>(w.side));
+            offset.push_back(w.offset);
+            height.push_back(w.height);
+            thickness.push_back(w.thickness);
+            material.push_back(static_cast<std::uint32_t>(w.material));
+        }
+        kvrec::KeyValueRecord walls;
+        walls.set("count", static_cast<std::uint64_t>(map.walls.size()));
+        walls.set("corridor", BlobFromU32s(corridor));
+        walls.set("u0", BlobFromFloats(u0));
+        walls.set("u1", BlobFromFloats(u1));
+        walls.set("side", BlobFromU32s(side));
+        walls.set("offset", BlobFromFloats(offset));
+        walls.set("height", BlobFromFloats(height));
+        walls.set("thickness", BlobFromFloats(thickness));
+        walls.set("material", BlobFromU32s(material));
+        root.set("walls", walls);
     }
 
     if (!map.markings.empty()) {
@@ -346,10 +372,23 @@ MapData LoadMapFromFile(const std::string& path) {
     std::string schema;
     if (parsed->get("schema", schema) && schema != "apex.map") return map;
 
-    // A newer writer may have rearranged sections; loading it half-way would
-    // produce a silently wrong track, so refuse instead.
+    // 只认当前格式：v3 的"断面折线 + 逐折点引用"在运行时已经不存在，半懂地读
+    // 进来只会得到一条静默错误的赛道（墙横穿路面、发车线折痕）。宁可拒绝并
+    // 告诉作者跑 `mapconv --upgrade`（docs/track-v4.md §5）。
     std::uint64_t version = 0;
-    if (parsed->get("format_version", version) && version > kMapFormatVersion) return map;
+    if (!parsed->get("format_version", version)) {
+        std::fprintf(stderr, "map_io: '%s' 没有 format_version，不是 apex.map 文件\n",
+                     path.c_str());
+        return MapData{};
+    }
+    if (version != kMapFormatVersion) {
+        std::fprintf(stderr,
+                     "map_io: '%s' 是 format_version=%llu，本引擎只读 %llu。"
+                     "v3 地图请先跑 `mapconv --upgrade <v3_csv_dir> <v4_csv_dir>`\n",
+                     path.c_str(), static_cast<unsigned long long>(version),
+                     static_cast<unsigned long long>(kMapFormatVersion));
+        return MapData{};
+    }
 
     std::string name;
     if (parsed->get("name", name)) map.name = name;
@@ -364,7 +403,7 @@ MapData LoadMapFromFile(const std::string& path) {
         }
     }
 
-    // ---- v3 段（缺段即空，v2 文件照旧可读）----
+    // ---- v4 段：材质 / 带表 / 走廊（参数场）/ 墙要素 ----
     kvrec::KeyValueRecord materials;
     if (parsed->get("materials", materials)) {
         std::uint64_t count = 0;
@@ -396,30 +435,17 @@ MapData LoadMapFromFile(const std::string& path) {
         }
     }
 
-    kvrec::KeyValueRecord sections;
-    if (parsed->get("sections", sections)) {
-        std::uint64_t count = 0;
-        (void)sections.get("count", count);
-        for (std::uint64_t i = 0; i < count; ++i) {
-            kvrec::KeyValueRecord rec;
-            if (!sections.get(std::to_string(i), rec)) break;
-            CrossSection s;
-            (void)rec.get("name", s.name);
-            std::string blob;
-            std::vector<float> lat, dh;
-            std::vector<std::uint32_t> mat;
-            if (rec.get("lat", blob)) lat = BlobToFloats(blob);
-            if (rec.get("dh", blob)) dh = BlobToFloats(blob);
-            if (rec.get("mat", blob)) mat = BlobToU32s(blob);
-            s.points.reserve(lat.size());
-            for (size_t k = 0; k < lat.size(); ++k) {
-                ProfilePoint p;
-                p.lateral = lat[k];
-                p.dh = k < dh.size() ? dh[k] : 0.f;
-                p.material = static_cast<int>(U32At(mat, k, 0));
-                s.points.push_back(p);
-            }
-            map.sections.push_back(std::move(s));
+    kvrec::KeyValueRecord bandsRec;
+    if (parsed->get("bands", bandsRec)) {
+        std::string blob;
+        std::vector<std::uint32_t> kind, mat;
+        if (bandsRec.get("kind", blob)) kind = BlobToU32s(blob);
+        if (bandsRec.get("mat", blob)) mat = BlobToU32s(blob);
+        for (size_t k = 0; k < kind.size(); ++k) {
+            BandDef b;
+            b.kind = static_cast<BandKind>(kind[k]);
+            b.material = static_cast<int>(U32At(mat, k, 0));
+            map.bands.push_back(b);
         }
     }
 
@@ -439,17 +465,25 @@ MapData LoadMapFromFile(const std::string& path) {
             c.terrainBlend = blend != 0;
             std::string blob;
             std::vector<float> sx, sy, sz;
-            std::vector<std::uint32_t> sect;
             if (rec.get("sx", blob)) sx = BlobToFloats(blob);
             if (rec.get("sy", blob)) sy = BlobToFloats(blob);
             if (rec.get("sz", blob)) sz = BlobToFloats(blob);
-            if (rec.get("sect", blob)) sect = BlobToU32s(blob);
-            c.samples.reserve(sx.size());
+            c.points.reserve(sx.size());
             for (size_t k = 0; k < sx.size(); ++k) {
-                CorridorSample s;
-                s.position = {sx[k], k < sy.size() ? sy[k] : 0.f, k < sz.size() ? sz[k] : 0.f};
-                s.section = static_cast<int>(U32At(sect, k, 0));
-                c.samples.push_back(s);
+                CorridorPoint p;
+                p.position = {sx[k], k < sy.size() ? sy[k] : 0.f, k < sz.size() ? sz[k] : 0.f};
+                c.points.push_back(p);
+            }
+            std::vector<float> profU, profP;
+            if (rec.get("prof_u", blob)) profU = BlobToFloats(blob);
+            if (rec.get("prof_p", blob)) profP = BlobToFloats(blob);
+            for (size_t k = 0; k < profU.size(); ++k) {
+                const size_t base = k * static_cast<size_t>(kProfileParamCount);
+                if (base + kProfileParamCount > profP.size()) break;
+                ProfileKey key;
+                key.u = profU[k];
+                std::memcpy(&key.params, profP.data() + base, sizeof(ProfileParams));
+                c.profile.push_back(key);
             }
             kvrec::KeyValueRecord zones;
             if (rec.get("zones", zones)) {
@@ -468,6 +502,33 @@ MapData LoadMapFromFile(const std::string& path) {
                 }
             }
             map.corridors.push_back(std::move(c));
+        }
+    }
+
+    kvrec::KeyValueRecord walls;
+    if (parsed->get("walls", walls)) {
+        std::string blob;
+        std::vector<std::uint32_t> corridor, side, material;
+        std::vector<float> u0, u1, offset, height, thickness;
+        if (walls.get("corridor", blob)) corridor = BlobToU32s(blob);
+        if (walls.get("u0", blob)) u0 = BlobToFloats(blob);
+        if (walls.get("u1", blob)) u1 = BlobToFloats(blob);
+        if (walls.get("side", blob)) side = BlobToU32s(blob);
+        if (walls.get("offset", blob)) offset = BlobToFloats(blob);
+        if (walls.get("height", blob)) height = BlobToFloats(blob);
+        if (walls.get("thickness", blob)) thickness = BlobToFloats(blob);
+        if (walls.get("material", blob)) material = BlobToU32s(blob);
+        for (size_t k = 0; k < u0.size(); ++k) {
+            WallSegment w;
+            w.corridor = static_cast<int>(U32At(corridor, k, 0));
+            w.u0 = u0[k];
+            w.u1 = k < u1.size() ? u1[k] : u0[k];
+            w.side = static_cast<WallSide>(U32At(side, k, 0));
+            w.offset = k < offset.size() ? offset[k] : 0.f;
+            w.height = k < height.size() ? height[k] : 1.1f;
+            w.thickness = k < thickness.size() ? thickness[k] : 0.6f;
+            w.material = static_cast<int>(U32At(material, k, 0));
+            map.walls.push_back(w);
         }
     }
 
@@ -567,7 +628,7 @@ MapData LoadMapFromFile(const std::string& path) {
         map.hasEnvironment = true;
     }
 
-    map.ok = !map.corridors.empty() && map.corridors.front().samples.size() >= 3;
+    map.ok = !map.corridors.empty() && map.corridors.front().points.size() >= 3;
     return map;
 }
 

@@ -7,20 +7,19 @@ module;
 
 module rush.engine.track;
 
-// 渲染网格构建器。每个构建器只做一件事，并且只通过剖面采样取几何：
-//   strips   —— 相邻折点对 × 材质（沥青/标线/路缘/缓冲/草地/砂石同一个机制）
-//   barriers —— 材质 surface == Wall 的剖面段，竖直挤出
+// 渲染网格构建器。每个构建器只做一件事，并且只从**同一个横断面**取几何：
+//   strips   —— 带表切出的格（沥青/标线/路缘/缓冲同一个机制）
+//   barriers —— 墙要素表（WallStrip），竖直挤出
 //   markings —— 起跑格 / DRS 线 / 分段线
-//   terrain  —— 高度柱 + 走廊混合
+//   terrain  —— 高度柱 + 走廊剖面薄壳
 //   props    —— 程序化树 与 内嵌网格原型
-// v2 那个 300 行的 BuildMesh 不再存在。
+// 墙不再是剖面里的一段，所以"墙被横向插值拖到路面上"不可能发生（v4 §4.3）。
 
 namespace apex {
 
 namespace {
 
 const Vec3 kUp{0.f, 1.f, 0.f};
-constexpr float kWallHeight = 1.2f;
 // 与 Track::BuildCollision 的细分规则保持一致（数值相同、含义相同）。
 constexpr float kStripPlanarTwist = 0.005f;
 constexpr int kMaxStripSplits = 96;
@@ -99,61 +98,98 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     const bool hasGrid = map.gridX.size() >= 2 && map.gridZ.size() >= 2;
     auto blendedHeight = [&](float x, float z) { return TerrainHeightAt(x, z); };
 
-    // ---------------- 条带 + 护栏 ----------------
+    // ---------------- 条带 + 墙 ----------------
     MeshChunker strips(kMaxVerts);
     MeshChunker barriers(kMaxVerts);
     for (int ci = 0; ci < static_cast<int>(corridors_.size()); ++ci) {
         const TrackCorridor& c = corridors_[static_cast<size_t>(ci)];
         const size_t n = c.samples.size();
+        if (n < 2) continue;
+        const float latLo = BandsAt(ci, c.samples.front().distance).lateral[0];
+        const float latHi = BandsAt(ci, c.samples.front().distance).lateral[kBandBoundaryCount - 1];
+        const float latSpan = std::max(latHi - latLo, 1e-3f);
+        CrossProfile prev = BandsAt(ci, c.samples[0].distance);
         for (size_t i = 0; i < n; ++i) {
             const size_t j = (i + 1 < n) ? i + 1 : (c.closed ? 0 : i);
-            if (j == i) continue;
-            const AlignedProfile p = AlignProfiles(ci, i);
-            if (!p.valid) continue;
+            if (j == i) break;
+            const CrossProfile cur = BandsAt(ci, c.samples[j].distance);
+            if (!prev.valid || !cur.valid) {
+                prev = cur;
+                continue;
+            }
             const TrackSample& s0 = c.samples[i];
             const TrackSample& s1 = c.samples[j];
 
-            for (size_t k = 0; k + 1 < p.l.size(); ++k) {
-                const int mi = p.material[k];
+            for (int k = 0; k < kBandQuadCount; ++k) {
+                const int mi = prev.material[ProfileQuadBand(k)];
                 if (mi < 0 || static_cast<size_t>(mi) >= materials_.size()) continue;
                 const Material& mat = materials_[static_cast<size_t>(mi)];
 
-                const Vec3 a = OnSample(s0, p.latA[k], p.dhA[k]);
-                const Vec3 b = OnSample(s0, p.latA[k + 1], p.dhA[k + 1]);
-                const Vec3 cc = OnSample(s1, p.latB[k], p.dhB[k]);
-                const Vec3 d = OnSample(s1, p.latB[k + 1], p.dhB[k + 1]);
+                const Vec3 a = OnSample(s0, prev.lateral[k], prev.dh[k]);
+                const Vec3 b = OnSample(s0, prev.lateral[k + 1], prev.dh[k + 1]);
+                const Vec3 cc = OnSample(s1, cur.lateral[k], cur.dh[k]);
+                const Vec3 d = OnSample(s1, cur.lateral[k + 1], cur.dh[k + 1]);
                 if (LengthSq(b - a) < 1e-8f) continue;
                 const Color color = MaterialColor(mat, s0.distance);
-
-                if (mat.surface == SurfaceClass::Wall) {
-                    PushWallFace(barriers, a, cc, kWallHeight, color);
-                    PushWallFace(barriers, b, d, kWallHeight, color);
-                    Vec3 up = Normalize(Cross(b - a, cc - a));
-                    if (up.y < 0.f) up = -up;
-                    PushQuad(barriers, a + kUp * kWallHeight, b + kUp * kWallHeight,
-                             cc + kUp * kWallHeight, d + kUp * kWallHeight, up, color, 0.f, 1.f,
-                             0.f, 1.f);
-                    continue;
-                }
 
                 Vec3 normal = Normalize(Cross(b - a, cc - a));
                 if (normal.y < 0.f) normal = -normal;
                 if (LengthSq(normal) < 1e-8f) normal = kUp;
-                // 与碰撞同一个细分规则：扭转大的段按横向切开，视觉面与碰撞面一致。
-                const float twist = std::fabs(p.dhA[k] + p.dhB[k + 1] - p.dhA[k + 1] - p.dhB[k]);
+                // 与碰撞同一个细分规则：扭转大的格按横向切开，视觉面与碰撞面一致。
+                const float twist =
+                    std::fabs(prev.dh[k] + cur.dh[k + 1] - prev.dh[k + 1] - cur.dh[k]);
                 const int splits =
                     std::clamp(static_cast<int>(std::ceil(twist / kStripPlanarTwist)), 1,
                                kMaxStripSplits);
                 const Vec3 lateralVec = b - a;
                 const Vec3 farVec = d - cc;
                 for (int sIdx = 0; sIdx < splits; ++sIdx) {
-                    const float u0 = static_cast<float>(sIdx) / static_cast<float>(splits);
-                    const float u1 = static_cast<float>(sIdx + 1) / static_cast<float>(splits);
-                    PushQuad(strips, a + lateralVec * u0, a + lateralVec * u1, cc + farVec * u0,
-                             cc + farVec * u1, normal, color, Lerp(p.l[k], p.l[k + 1], u0),
-                             Lerp(p.l[k], p.l[k + 1], u1), s0.distance, s1.distance);
+                    const float w0 = static_cast<float>(sIdx) / static_cast<float>(splits);
+                    const float w1 = static_cast<float>(sIdx + 1) / static_cast<float>(splits);
+                    PushQuad(strips, a + lateralVec * w0, a + lateralVec * w1, cc + farVec * w0,
+                             cc + farVec * w1, normal, color,
+                             (prev.lateral[k] - latLo) / latSpan,
+                             (prev.lateral[k + 1] - latLo) / latSpan, s0.distance, s1.distance);
                 }
             }
+            prev = cur;
+        }
+    }
+
+    // 墙/护栏：要素表 → 逐样品条带。墙底跟着该侧平台外沿的高度走。
+    for (const WallStrip& strip : wallStrips_) {
+        const int ci = strip.corridor;
+        const TrackCorridor& c = corridors_[static_cast<size_t>(ci)];
+        const size_t n = c.samples.size();
+        if (strip.material < 0 || static_cast<size_t>(strip.material) >= materials_.size()) {
+            continue;
+        }
+        const Material& mat = materials_[static_cast<size_t>(strip.material)];
+        const int edgeIndex = strip.left ? 0 : kBandBoundaryCount - 1;
+        const float sign = strip.left ? -1.f : 1.f;
+        for (size_t k = strip.firstSample; k < strip.lastSample && k < n; ++k) {
+            size_t j = k + 1;
+            if (j >= n) {
+                if (!c.closed) break;
+                j = 0;
+            }
+            const CrossProfile a = BandsAt(ci, c.samples[k].distance);
+            const CrossProfile b = BandsAt(ci, c.samples[j].distance);
+            if (!a.valid || !b.valid) continue;
+            const float innerA = a.lateral[edgeIndex] + sign * strip.offset;
+            const float innerB = b.lateral[edgeIndex] + sign * strip.offset;
+            const float outerA = innerA + sign * strip.thickness;
+            const float outerB = innerB + sign * strip.thickness;
+            const Color color = MaterialColor(mat, c.samples[k].distance);
+            const Vec3 inA = OnSample(c.samples[k], innerA, a.dh[edgeIndex]);
+            const Vec3 inB = OnSample(c.samples[j], innerB, b.dh[edgeIndex]);
+            const Vec3 outA = OnSample(c.samples[k], outerA, a.dh[edgeIndex]);
+            const Vec3 outB = OnSample(c.samples[j], outerB, b.dh[edgeIndex]);
+            const Vec3 top = kUp * strip.height;
+            PushWallFace(barriers, inA, inB, strip.height, color);
+            PushWallFace(barriers, outA, outB, strip.height, color);
+            PushQuad(barriers, inA + top, outA + top, inB + top, outB + top, kUp, color, 0.f, 1.f,
+                     0.f, 1.f);
         }
     }
     upload(strips, kInvalidTexture);

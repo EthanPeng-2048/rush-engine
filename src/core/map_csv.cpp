@@ -4,6 +4,7 @@ module;
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <filesystem>
 #include <fstream>
@@ -14,13 +15,18 @@ module;
 
 module rush.engine.core;
 
-// CSV authoring import for tools/mapconv. Runtime game path uses LoadMapData
-// (.rushmap) only — this file exists so the converter can share MapData.
+// CSV authoring import for tools/mapconv（docs/track-v4.md §4.5）。Runtime game
+// path uses LoadMapData (.rushmap) only — this file exists so the converter can
+// share MapData.
 //
-// Layout: docs/track-v3.md §9.1 — track.csv rows `x, z, y, profile[, corridor
-// [, closed[, terrain_blend]]]` plus
-// sections/materials/markings/props/zones/environment/terrain
-// and optional props/<name>.obj meshes.
+//   centerline.csv   x, z, y[, corridor[, closed[, terrain_blend]]]
+//   profile.csv      corridor, u, key=value ...          （关键帧，逐参数继承）
+//   bands.csv        role, material                      （9 条，顺序即契约）
+//   walls.csv        corridor, u0, u1, side, offset, height, thickness, material
+//   materials/markings/zones/props/terrain/environment.csv  与 v3 同格式
+//
+// v3 源（track.csv + sections.csv）在这里明确报错：断面折线不是 v4 的输入，
+// 先跑 `mapconv --upgrade`。
 
 namespace apex {
 
@@ -52,14 +58,6 @@ std::string Lower(const std::string& s) {
     return out;
 }
 
-// Author columns are numbers; a profile name in that slot is the v3 marker.
-bool IsNumber(const std::string& s) {
-    if (s.empty()) return false;
-    char* end = nullptr;
-    std::strtof(s.c_str(), &end);
-    return end != nullptr && *end == '\0';
-}
-
 bool Fail(const std::string& msg) {
     std::fprintf(stderr, "map_csv: %s\n", msg.c_str());
     return false;
@@ -75,7 +73,7 @@ SurfaceClass ParseSurface(const std::string& name) {
 }
 
 // 材质表落地：内置缺省表打底，materials.csv 按 id 覆盖/追加。返回的索引即
-// 剖面里写的 material 值（id 解析成下标只发生在这里）。
+// 带表里写的 material 值（id 解析成下标只发生在这里）。
 struct MaterialTableBuilder {
     std::vector<Material> table = DefaultMaterials();
     bool materialized = false;
@@ -121,6 +119,25 @@ struct MaterialTableBuilder {
     }
 };
 
+// 带表角色的规范名（顺序即契约，错一个就报错——这类错只有靠名字才能早发现）。
+const char* const kBandRoleNames[kBandCount] = {
+    "runoff_l_outer", "runoff_l_inner", "kerb_l",   "line_l",  "asphalt",
+    "line_r",         "kerb_r",         "runoff_r_inner", "runoff_r_outer",
+};
+
+// 剖面参数的名字表（profile.csv 的 key=value）。下标即 ProfileParams 的字段序。
+struct ParamField {
+    const char* name;
+    int offsetFloats;
+};
+const ParamField kParamFields[kProfileParamCount] = {
+    {"half_width_l", 0},   {"half_width_r", 1},  {"line_w", 2},         {"camber", 3},
+    {"bank_deg", 4},       {"kerb_w", 5},        {"kerb_h", 6},         {"runoff_in_l", 7},
+    {"runoff_in_r", 8},      {"runoff_out_l", 9},      {"runoff_out_r", 10},
+    {"runoff_drop_in_l", 11}, {"runoff_drop_in_r", 12}, {"runoff_drop_out_l", 13},
+    {"runoff_drop_out_r", 14}, {"blend", 15},
+};
+
 }  // namespace
 
 MapData LoadMapFromCsvDir(const std::string& dir) {
@@ -128,98 +145,223 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
     const std::filesystem::path root(dir);
     map.name = root.filename().string();
 
-    // ---- materials.csv（v3，可选）----
+    // v3 作者源在这里明确拒绝：v4 不读断面折线（docs/track-v4.md §5）。
+    {
+        std::error_code ec;
+        const bool hasCenterline = std::filesystem::exists(root / "centerline.csv", ec);
+        if (!hasCenterline) {
+            if (std::filesystem::exists(root / "track.csv", ec)) {
+                Fail(dir + " 是 v3 作者源（track.csv/sections.csv）。先升级："
+                     "mapconv --upgrade <v3_dir> <v4_dir>");
+            } else {
+                Fail(dir + " 缺少 centerline.csv");
+            }
+            return MapData{};
+        }
+    }
+
+    // ---- materials.csv（可选）----
     MaterialTableBuilder matBuilder;
     if (!matBuilder.Load(root / "materials.csv")) return MapData{};
 
-    // ---- sections.csv（v3，可选但 v3 地图必需）----
-    std::map<std::string, int> sectionIndex;
+    // ---- bands.csv（可选，缺省用 DefaultBands）----
     {
-        std::ifstream in(root / "sections.csv");
+        std::ifstream in(root / "bands.csv");
         if (in) {
-            std::string current;
             std::string line;
+            size_t lineNo = 0;
+            int index = 0;
             while (std::getline(in, line)) {
+                ++lineNo;
                 if (IsCommentOrEmpty(line)) continue;
                 const std::vector<std::string> f = SplitCsv(line);
-                if (f.size() < 4) continue;
-                if (f[0] != current) {
-                    // 同名剖面必须连续出现，否则重名会被静默拆成两个剖面。
-                    if (sectionIndex.count(f[0])) {
-                        Fail("sections.csv: 剖面 '" + f[0] + "' 的行不连续");
-                        return MapData{};
-                    }
-                    CrossSection s;
-                    s.name = f[0];
-                    sectionIndex[f[0]] = static_cast<int>(map.sections.size());
-                    map.sections.push_back(std::move(s));
-                    current = f[0];
-                }
-                ProfilePoint p;
-                p.lateral = std::stof(f[1]);
-                p.dh = std::stof(f[2]);
-                p.material = matBuilder.IndexOf(f[3]);
-                if (p.material < 0) {
-                    Fail("sections.csv: 未知材质 id '" + f[3] + "'");
+                if (f.size() < 2) continue;
+                if (index >= kBandCount) {
+                    Fail("bands.csv: 多于 " + std::to_string(kBandCount) + " 条带");
                     return MapData{};
                 }
-                map.sections[static_cast<size_t>(sectionIndex[current])].points.push_back(p);
+                if (Lower(f[0]) != kBandRoleNames[index]) {
+                    Fail("bands.csv 第 " + std::to_string(lineNo) + " 行: 期望角色 '" +
+                         kBandRoleNames[index] + "'，实际 '" + f[0] + "'（顺序即契约）");
+                    return MapData{};
+                }
+                BandDef band;
+                band.kind = (index == 2 || index == 6)   ? BandKind::Kerb
+                            : (index == 3 || index == 5) ? BandKind::Line
+                                                         : (index == 4 ? BandKind::Asphalt
+                                                                       : BandKind::Runoff);
+                band.material = matBuilder.IndexOf(f[1]);
+                if (band.material < 0) {
+                    Fail("bands.csv: 未知材质 id '" + f[1] + "'");
+                    return MapData{};
+                }
+                map.bands.push_back(band);
+                ++index;
+            }
+            if (!map.bands.empty() && index != kBandCount) {
+                Fail("bands.csv: 只有 " + std::to_string(index) + " 条带，必须是 " +
+                     std::to_string(kBandCount));
+                return MapData{};
             }
         }
     }
     if (matBuilder.materialized) map.materials = matBuilder.table;
 
-    // ---- track.csv（必需；v2 行 or v3 行）----
+    // ---- centerline.csv（必需；行必须按走廊连续）----
     {
-        std::ifstream in(root / "track.csv");
+        std::ifstream in(root / "centerline.csv");
         if (!in) return MapData{};
         std::map<std::string, int> corridorIndex;
         std::string line;
         while (std::getline(in, line)) {
             if (IsCommentOrEmpty(line)) continue;
             const std::vector<std::string> f = SplitCsv(line);
-            if (f.size() < 4) continue;
-
-            // row: x, z, y, profile[, corridor[, closed[, terrain_blend]]]
-            if (map.sections.empty()) {
-                Fail("track.csv: v3 行引用了剖面但目录里没有 sections.csv");
-                return MapData{};
-            }
-            const std::string& profile = f[3];
-            const auto secIt = sectionIndex.find(profile);
-            if (secIt == sectionIndex.end()) {
-                Fail("track.csv: 剖面 '" + profile + "' 未在 sections.csv 中定义");
-                return MapData{};
-            }
-            const std::string corridorName = f.size() >= 5 && !f[4].empty() ? f[4] : "main";
+            if (f.size() < 3) continue;
+            const std::string corridorName = f.size() >= 4 && !f[3].empty() ? f[3] : "main";
             int ci = 0;
             const auto found = corridorIndex.find(corridorName);
             if (found == corridorIndex.end()) {
                 Corridor c;
                 c.name = corridorName;
-                if (f.size() >= 6 && !f[5].empty()) c.closed = std::stof(f[5]) != 0.f;
-                // 第 7 列 terrain_blend=0：这条走廊不参与地形混合（上跨桥 / 隧道）。
-                if (f.size() >= 7 && !f[6].empty()) c.terrainBlend = std::stof(f[6]) != 0.f;
+                if (f.size() >= 5 && !f[4].empty()) c.closed = std::stof(f[4]) != 0.f;
+                // 第 6 列 terrain_blend=0：这条走廊不参与地形混合（上跨桥 / 隧道）。
+                if (f.size() >= 6 && !f[5].empty()) c.terrainBlend = std::stof(f[5]) != 0.f;
                 ci = static_cast<int>(map.corridors.size());
                 corridorIndex[corridorName] = ci;
                 map.corridors.push_back(std::move(c));
             } else {
                 ci = found->second;
-                // 行必须按走廊连续，否则样品顺序会乱掉。
                 if (static_cast<size_t>(ci) != map.corridors.size() - 1) {
-                    Fail("track.csv: 走廊 '" + corridorName + "' 的行不连续");
+                    Fail("centerline.csv: 走廊 '" + corridorName + "' 的行不连续");
                     return MapData{};
                 }
             }
-            CorridorSample s;
-            s.position = {std::stof(f[0]), std::stof(f[2]), std::stof(f[1])};
-            s.section = secIt->second;
-            map.corridors[static_cast<size_t>(ci)].samples.push_back(s);
+            CorridorPoint p;
+            p.position = {std::stof(f[0]), std::stof(f[2]), std::stof(f[1])};
+            map.corridors[static_cast<size_t>(ci)].points.push_back(p);
         }
     }
-    if (!map.corridors.empty() && map.corridors.front().name != "main") {
-        Fail("track.csv: corridors[0] 必须是主赛道（corridor 列留空或写 main）");
+    if (map.corridors.empty()) return MapData{};
+    if (map.corridors.front().name != "main") {
+        Fail("centerline.csv: corridors[0] 必须是主赛道（corridor 列留空或写 main）");
         return MapData{};
+    }
+
+    // ---- profile.csv（必需）：关键帧，未写的字段继承上一帧 ----
+    {
+        std::ifstream in(root / "profile.csv");
+        if (!in) {
+            Fail("缺少 profile.csv（v4 的剖面是参数场关键帧）");
+            return MapData{};
+        }
+        std::map<std::string, ProfileParams> inherited;
+        std::string line;
+        size_t lineNo = 0;
+        while (std::getline(in, line)) {
+            ++lineNo;
+            if (IsCommentOrEmpty(line)) continue;
+            const std::vector<std::string> f = SplitCsv(line);
+            if (f.size() < 2) continue;
+            const std::string corridorName = f[0].empty() ? "main" : f[0];
+            int ci = -1;
+            for (size_t k = 0; k < map.corridors.size(); ++k) {
+                if (map.corridors[k].name == corridorName) ci = static_cast<int>(k);
+            }
+            if (ci < 0) {
+                Fail("profile.csv 第 " + std::to_string(lineNo) + " 行: 未知走廊 '" +
+                     corridorName + "'");
+                return MapData{};
+            }
+            ProfileKey key;
+            key.u = std::stof(f[1]);
+            ProfileParams& params = key.params;
+            auto it = inherited.find(corridorName);
+            if (it != inherited.end()) params = it->second;
+
+            float* raw = nullptr;
+            float scratch[kProfileParamCount];
+            std::memcpy(scratch, &params, sizeof(scratch));
+            raw = scratch;
+            for (size_t k = 2; k < f.size(); ++k) {
+                if (f[k].empty()) continue;
+                const size_t eq = f[k].find('=');
+                if (eq == std::string::npos) {
+                    Fail("profile.csv 第 " + std::to_string(lineNo) + " 行: '" + f[k] +
+                         "' 不是 key=value");
+                    return MapData{};
+                }
+                const std::string name = Lower(f[k].substr(0, eq));
+                const float value = std::stof(f[k].substr(eq + 1));
+                int slot = -1;
+                for (int pi = 0; pi < kProfileParamCount; ++pi) {
+                    if (name == kParamFields[pi].name) slot = kParamFields[pi].offsetFloats;
+                }
+                if (slot < 0) {
+                    Fail("profile.csv 第 " + std::to_string(lineNo) + " 行: 未知参数 '" + name +
+                         "'");
+                    return MapData{};
+                }
+                raw[slot] = value;
+            }
+            std::memcpy(&params, raw, sizeof(params));
+            inherited[corridorName] = params;
+            map.corridors[static_cast<size_t>(ci)].profile.push_back(key);
+        }
+        for (const Corridor& c : map.corridors) {
+            if (c.profile.empty()) {
+                Fail("profile.csv: 走廊 '" + c.name + "' 没有关键帧");
+                return MapData{};
+            }
+        }
+    }
+
+    // ---- walls.csv（可选）：墙/护栏要素表 ----
+    {
+        std::ifstream in(root / "walls.csv");
+        std::string line;
+        size_t lineNo = 0;
+        while (std::getline(in, line)) {
+            ++lineNo;
+            if (IsCommentOrEmpty(line)) continue;
+            const std::vector<std::string> f = SplitCsv(line);
+            if (f.size() < 8) {
+                Fail("walls.csv 第 " + std::to_string(lineNo) + " 行: 需要 8 列");
+                return MapData{};
+            }
+            WallSegment w;
+            const std::string corridorName = f[0].empty() ? "main" : f[0];
+            w.corridor = -1;
+            for (size_t k = 0; k < map.corridors.size(); ++k) {
+                if (map.corridors[k].name == corridorName) w.corridor = static_cast<int>(k);
+            }
+            if (w.corridor < 0) {
+                Fail("walls.csv 第 " + std::to_string(lineNo) + " 行: 未知走廊 '" + corridorName +
+                     "'");
+                return MapData{};
+            }
+            w.u0 = std::stof(f[1]);
+            w.u1 = std::stof(f[2]);
+            const std::string side = Lower(f[3]);
+            if (side == "left") {
+                w.side = WallSide::Left;
+            } else if (side == "right") {
+                w.side = WallSide::Right;
+            } else if (side == "both") {
+                w.side = WallSide::Both;
+            } else {
+                Fail("walls.csv 第 " + std::to_string(lineNo) + " 行: 侧别必须是 left/right/both");
+                return MapData{};
+            }
+            w.offset = std::stof(f[4]);
+            w.height = std::stof(f[5]);
+            w.thickness = std::stof(f[6]);
+            w.material = matBuilder.IndexOf(f[7]);
+            if (w.material < 0) {
+                Fail("walls.csv: 未知材质 id '" + f[7] + "'");
+                return MapData{};
+            }
+            map.walls.push_back(w);
+        }
     }
 
     // ---- terrain.csv — optional height posts. ----
@@ -261,7 +403,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
         }
     }
 
-    // ---- props.csv（v3，可选）----
+    // ---- props.csv（可选）----
     // Columns: proto, x, z, y, yaw_deg, scale. `tree` is the procedural
     // builtin; any other name loads props/<name>.obj as an embedded mesh.
     {
@@ -305,7 +447,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
         }
     }
 
-    // ---- markings.csv（v3，可选）----
+    // ---- markings.csv（可选）----
     {
         std::ifstream in(root / "markings.csv");
         std::string line;
@@ -334,7 +476,6 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
     }
 
     // ---- zones.csv（可选）----
-    // v2 只写 drs 行且没有走廊列；v3 加了 pit_speed / sector 与走廊名。
     {
         std::ifstream in(root / "zones.csv");
         std::string line;
@@ -373,7 +514,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
         }
     }
 
-    // ---- environment.csv（v3，可选）---- key, value[, value, value]
+    // ---- environment.csv（可选）---- key, value[, value, value]
     {
         std::ifstream in(root / "environment.csv");
         if (in) {
@@ -415,7 +556,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
         }
     }
 
-    map.ok = !map.corridors.empty() && map.corridors.front().samples.size() >= 3;
+    map.ok = !map.corridors.empty() && map.corridors.front().points.size() >= 3;
     return map;
 }
 

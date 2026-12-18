@@ -10,14 +10,8 @@ module rush.engine.core;
 
 namespace apex {
 
-namespace {
-
-constexpr float kLateralEpsilon = 1e-4f;
-
-}  // namespace
-
 std::vector<Material> DefaultMaterials() {
-    // 索引顺序是契约（sections.csv 里没写 materials.csv 时剖面按下标引用）。
+    // 索引顺序是契约（作者源没写 materials.csv 时带表按下标引用）。
     // 数值来源：v2 各构建器里散落的硬编码摩擦与颜色，收拢到这里一处。
     return {
         // 0 asphalt
@@ -49,6 +43,11 @@ const std::vector<Material>& MaterialTable(const MapData& map) {
     return map.materials.empty() ? kDefaults : map.materials;
 }
 
+const std::vector<BandDef>& BandTable(const MapData& map) {
+    static const std::vector<BandDef> kDefaults = DefaultBands();
+    return map.bands.empty() ? kDefaults : map.bands;
+}
+
 bool ValidateMap(const MapData& map, std::string& why) {
     const std::vector<Material>& mats = MaterialTable(map);
     for (size_t i = 0; i < mats.size(); ++i) {
@@ -72,27 +71,28 @@ bool ValidateMap(const MapData& map, std::string& why) {
         }
     }
 
-    if (map.sections.empty()) {
-        why = "sections: 没有任何剖面";
+    // ---- 带表：拓扑是本契约的骨架（docs/track-v4.md §4.1）----
+    // 顺序/数量写死在代码里，作者源只能改材质。这里就是"带被拖到别处"的终审。
+    const std::vector<BandDef>& bands = BandTable(map);
+    static const BandKind kBandOrder[kBandCount] = {
+        BandKind::Runoff, BandKind::Runoff, BandKind::Kerb,   BandKind::Line, BandKind::Asphalt,
+        BandKind::Line,   BandKind::Kerb,   BandKind::Runoff, BandKind::Runoff,
+    };
+    if (static_cast<int>(bands.size()) != kBandCount) {
+        why = "bands: 带数必须是 " + std::to_string(kBandCount) + "，实际 " +
+              std::to_string(bands.size());
         return false;
     }
-    for (size_t si = 0; si < map.sections.size(); ++si) {
-        const CrossSection& s = map.sections[si];
-        const std::string tag = "sections['" + s.name + "']";
-        if (s.points.size() < 2) {
-            why = tag + ": 折点少于 2";
+    for (int k = 0; k < kBandCount; ++k) {
+        if (bands[static_cast<size_t>(k)].kind != kBandOrder[k]) {
+            why = "bands[" + std::to_string(k) + "]: 角色顺序错（必须是 "
+                  "runoff|runoff|kerb|line|asphalt|line|kerb|runoff|runoff）";
             return false;
         }
-        for (size_t k = 0; k < s.points.size(); ++k) {
-            if (k > 0 && s.points[k].lateral <= s.points[k - 1].lateral + kLateralEpsilon) {
-                why = tag + ": 折点 lateral 未按升序（第 " + std::to_string(k) + " 个）";
-                return false;
-            }
-            const int m = s.points[k].material;
-            if (m < 0 || static_cast<size_t>(m) >= mats.size()) {
-                why = tag + ": 材质索引 " + std::to_string(m) + " 越界";
-                return false;
-            }
+        const int m = bands[static_cast<size_t>(k)].material;
+        if (m < 0 || static_cast<size_t>(m) >= mats.size()) {
+            why = "bands[" + std::to_string(k) + "]: 材质索引 " + std::to_string(m) + " 越界";
+            return false;
         }
     }
 
@@ -103,13 +103,74 @@ bool ValidateMap(const MapData& map, std::string& why) {
     for (size_t ci = 0; ci < map.corridors.size(); ++ci) {
         const Corridor& c = map.corridors[ci];
         const std::string tag = "corridors[" + std::to_string(ci) + "]('" + c.name + "')";
-        if (c.samples.size() < 3) {
-            why = tag + ": 样品少于 3";
+        if (c.points.size() < 3) {
+            why = tag + ": 控制点少于 3";
             return false;
         }
-        for (const CorridorSample& s : c.samples) {
-            if (s.section < 0 || static_cast<size_t>(s.section) >= map.sections.size()) {
-                why = tag + ": 引用了不存在的剖面 " + std::to_string(s.section);
+        if (c.profile.empty()) {
+            why = tag + ": 没有剖面关键帧";
+            return false;
+        }
+        for (size_t k = 0; k < c.profile.size(); ++k) {
+            const ProfileKey& key = c.profile[k];
+            const std::string ktag = tag + " 关键帧[" + std::to_string(k) + "]";
+            if (!(key.u >= 0.f) || !(key.u <= 1.f)) {
+                why = ktag + ": u 不在 [0,1]";
+                return false;
+            }
+            if (k > 0 && !(key.u > c.profile[k - 1].u)) {
+                why = ktag + ": u 未严格递增";
+                return false;
+            }
+            const ProfileParams& p = key.params;
+            if (!(p.halfWidthL > 0.5f) || !(p.halfWidthR > 0.5f) || p.halfWidthL > 60.f ||
+                p.halfWidthR > 60.f) {
+                why = ktag + ": half_width 越界（0.5..60 m）";
+                return false;
+            }
+            if (p.lineWidth < 0.f || p.lineWidth > 2.f) {
+                why = ktag + ": line_width 越界（0..2 m）";
+                return false;
+            }
+            if (p.camber < 0.f || p.camber > 2.f) {
+                why = ktag + ": camber 越界（0..2 m）";
+                return false;
+            }
+            if (std::fabs(p.bankDeg) > 30.f) {
+                why = ktag + ": bank_deg 超过 30°";
+                return false;
+            }
+            if (p.kerbWidth < 0.f || p.kerbWidth > 5.f) {
+                why = ktag + ": kerb_w 越界（0..5 m）";
+                return false;
+            }
+            if (p.kerbRise < -0.5f || p.kerbRise > 1.f) {
+                why = ktag + ": kerb_h 越界（-0.5..1 m）";
+                return false;
+            }
+            const float runoffWidths[4] = {p.runoffInnerL, p.runoffInnerR, p.runoffOuterL,
+                                           p.runoffOuterR};
+            for (float w : runoffWidths) {
+                if (w < 0.f || w > 100.f) {
+                    why = ktag + ": runoff 宽度越界（0..100 m）";
+                    return false;
+                }
+            }
+            const float drops[4] = {p.runoffDropInL, p.runoffDropInR, p.runoffDropOutL,
+                                    p.runoffDropOutR};
+            for (float d : drops) {
+                if (d < -3.f || d > 5.f) {
+                    why = ktag + ": runoff_drop 越界（-3..5 m）";
+                    return false;
+                }
+            }
+            if (p.blend < 1.f || p.blend > 500.f) {
+                why = ktag + ": blend 越界（1..500 m）";
+                return false;
+            }
+            const CrossProfile cp = EvaluateProfile(p, bands);
+            if (!cp.valid) {
+                why = ktag + ": 参数生成的横断面不自洽（带边界横向倒退或非有限值）";
                 return false;
             }
         }
@@ -118,6 +179,41 @@ bool ValidateMap(const MapData& map, std::string& why) {
                 why = tag + ": 语义区比例越界或倒置";
                 return false;
             }
+        }
+    }
+
+    // ---- 墙/护栏：要素表（docs/track-v4.md §4.3）----
+    for (size_t wi = 0; wi < map.walls.size(); ++wi) {
+        const WallSegment& w = map.walls[wi];
+        const std::string tag = "walls[" + std::to_string(wi) + "]";
+        if (w.corridor < 0 || static_cast<size_t>(w.corridor) >= map.corridors.size()) {
+            why = tag + ": 走廊索引越界";
+            return false;
+        }
+        const int side = static_cast<int>(w.side);
+        if (side < 0 || side > 2) {
+            why = tag + ": 未知侧别";
+            return false;
+        }
+        if (!(w.u0 >= 0.f) || !(w.u1 <= 1.f) || !(w.u1 > w.u0)) {
+            why = tag + ": u 区间越界或倒置";
+            return false;
+        }
+        if (w.offset < 0.f || w.offset > 60.f) {
+            why = tag + ": offset 越界（0..60 m，墙在平台外沿之外）";
+            return false;
+        }
+        if (!(w.height > 0.f) || w.height > 6.f) {
+            why = tag + ": height 越界（0..6 m）";
+            return false;
+        }
+        if (!(w.thickness > 0.f) || w.thickness > 5.f) {
+            why = tag + ": thickness 越界（0..5 m）";
+            return false;
+        }
+        if (w.material < 0 || static_cast<size_t>(w.material) >= mats.size()) {
+            why = tag + ": 材质索引越界";
+            return false;
         }
     }
 

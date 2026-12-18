@@ -6,11 +6,11 @@ module;
 
 module rush.engine.track;
 
-// 静态碰撞：剖面段 → 静态斜盒。与网格走同一份 ProfileAt 数据（AlignProfiles），
-// 所以"看着是坡、开着是平的"不可能发生。
+// 静态碰撞：横断面的每一格 → 静态斜盒，墙要素 → 竖直盒。与网格走同一份
+// BandsAt，所以"看着是坡、开着是平的"不可能发生（docs/track-v4.md §4.2）。
 //
 // material.surface 决定物理行为类（road/grass/gravel/wall），friction/restitution
-// 直接进 BodyDesc —— v2 里散落在构建器的硬编码常量不再存在。
+// 直接进 BodyDesc —— 构建器里没有硬编码常量。
 
 namespace apex {
 
@@ -18,10 +18,9 @@ namespace {
 
 const Vec3 kUp{0.f, 1.f, 0.f};
 constexpr float kSlabHalfThickness = 0.35f;
-constexpr float kWallHalfHeight = 0.6f;
-// 斜盒是一块平面，四边形的双线性面在倾斜过渡处是扭转的。按横向把一段切成
+// 斜盒是一块平面，四边形的双线性面在倾斜过渡处是扭转的。按横向把一格切成
 // splits 块，让每块的扭转量小于 kSlabPlanarTwist —— 网格用同一个规则细分，
-// 所以视觉、碰撞、ProfileAt 三者的差就是这点细分误差。
+// 所以视觉、碰撞、BandsAt 三者的差就是这点细分误差。
 constexpr float kSlabPlanarTwist = 0.005f;
 constexpr int kMaxSlabSplits = 96;
 
@@ -32,13 +31,12 @@ Vec3 OnSample(const TrackSample& s, float lateral, float dh) {
 // 一块多边形（3 或 4 个共面角点）→ 一个静态盒。`x` 是面内横向轴、`normal` 是
 // 面法线（两者正交且已归一化），都由调用方从同一个四边形算好——三角面共用同一
 // 组基底，拼出来才不会歪。
-void EmitSlab(IPhysicsWorld& world, const Material& mat, const std::vector<Vec3>& corners,
-              bool vertical) {
+void EmitSlab(IPhysicsWorld& world, const Material& mat, const std::vector<Vec3>& corners) {
     if (corners.size() < 3) return;
     // corners[0] -> [1] 沿横向，[0] -> [2] 沿前进方向。
     const Vec3 lateralVec = corners[1] - corners[0];
     if (LengthSq(lateralVec) < 1e-6f) return;
-    Vec3 x = Normalize(lateralVec);
+    const Vec3 x = Normalize(lateralVec);
     Vec3 normal = Normalize(Cross(lateralVec, corners[2] - corners[0]));
     if (LengthSq(normal) < 1e-8f) normal = kUp;
     if (normal.y < 0.f) normal = -normal;
@@ -63,20 +61,40 @@ void EmitSlab(IPhysicsWorld& world, const Material& mat, const std::vector<Vec3>
     body.friction = mat.friction;
     body.restitution = mat.restitution;
     body.userData = SurfaceTag(static_cast<SurfaceType>(mat.surface));
+    body.transform.position = faceCenter + x * (0.5f * (minX + maxX)) +
+                              z * (0.5f * (minZ + maxZ)) - normal * kSlabHalfThickness;
+    body.transform.rotation = QuatFromBasis(x, normal, z);
+    body.halfExtents = {std::max(0.5f * (maxX - minX), 0.05f), kSlabHalfThickness,
+                        std::max(0.5f * (maxZ - minZ), 0.05f)};
+    (void)world.CreateBody(body);
+}
 
-    if (vertical) {
-        // 护栏：剖面里那一段横跨就是墙的厚度，竖直挤出到墙高。
-        body.transform.position = faceCenter + kUp * kWallHalfHeight;
-        body.transform.rotation = QuatFromBasis(x, kUp, Normalize(Cross(x, kUp)));
-        body.halfExtents = {std::max(0.5f * (maxX - minX), 0.05f), kWallHalfHeight,
-                            std::max(0.5f * (maxZ - minZ), 0.05f)};
-    } else {
-        body.transform.position = faceCenter + x * (0.5f * (minX + maxX)) +
-                                  z * (0.5f * (minZ + maxZ)) - normal * kSlabHalfThickness;
-        body.transform.rotation = QuatFromBasis(x, normal, z);
-        body.halfExtents = {std::max(0.5f * (maxX - minX), 0.05f), kSlabHalfThickness,
-                            std::max(0.5f * (maxZ - minZ), 0.05f)};
-    }
+// 墙：一块竖直盒。底面四角分别是内壁/外壁在相邻两个样品上的落点，向上长 height。
+void EmitWallBody(IPhysicsWorld& world, const Material& mat, const Vec3& inA, const Vec3& outA,
+                   const Vec3& inB, const Vec3& outB, float height) {
+    const Vec3 thicknessVec = outA - inA;
+    if (LengthSq(thicknessVec) < 1e-6f) return;
+    const Vec3 midA = (inA + outA) * 0.5f;
+    const Vec3 midB = (inB + outB) * 0.5f;
+    const Vec3 along = midB - midA;
+    const float length = Length(along);
+    if (length < 1e-4f) return;
+
+    const Vec3 x = Normalize(thicknessVec);
+    const Vec3 y = Normalize(Cross(along / length, x));
+    if (LengthSq(y) < 1e-8f) return;
+    const Vec3 z = Normalize(Cross(x, y));
+    if (LengthSq(z) < 1e-8f) return;
+
+    BodyDesc body;
+    body.mass = 0.f;
+    body.friction = mat.friction;
+    body.restitution = mat.restitution;
+    body.userData = SurfaceTag(static_cast<SurfaceType>(mat.surface));
+    body.transform.position = (midA + midB) * 0.5f + kUp * (0.5f * height);
+    body.transform.rotation = QuatFromBasis(x, y, z);
+    body.halfExtents = {std::max(0.5f * Length(thicknessVec), 0.05f), 0.5f * height,
+                        std::max(0.5f * length, 0.05f)};
     (void)world.CreateBody(body);
 }
 
@@ -92,9 +110,9 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
     float floorY = map.MinTerrainY();
     for (const TrackCorridor& c : corridors_) {
         for (const TrackSample& s : c.samples) {
-            if (s.section < 0 || static_cast<size_t>(s.section) >= sections_.size()) continue;
-            for (const ProfilePoint& point : sections_[static_cast<size_t>(s.section)].points) {
-                floorY = std::min(floorY, s.position.y + point.dh);
+            const CrossProfile cp = EvaluateProfile(s.params, bands_);
+            for (int k = 0; k < kBandBoundaryCount; ++k) {
+                floorY = std::min(floorY, s.position.y + cp.dh[k]);
             }
         }
     }
@@ -109,48 +127,83 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
     for (int ci = 0; ci < static_cast<int>(corridors_.size()); ++ci) {
         const TrackCorridor& c = corridors_[static_cast<size_t>(ci)];
         const size_t n = c.samples.size();
+        if (n < 2) continue;
+        CrossProfile prev = BandsAt(ci, c.samples[0].distance);
         for (size_t i = 0; i < n; ++i) {
             const size_t j = (i + 1 < n) ? i + 1 : (c.closed ? 0 : i);
-            if (j == i) continue;
-            const AlignedProfile p = AlignProfiles(ci, i);
-            if (!p.valid) continue;
+            if (j == i) break;
+            const CrossProfile cur = BandsAt(ci, c.samples[j].distance);
+            if (!prev.valid || !cur.valid) {
+                prev = cur;
+                continue;
+            }
             const TrackSample& s0 = c.samples[i];
             const TrackSample& s1 = c.samples[j];
 
-            // 一个剖面段至少一个静态体：camber/倾角只有这样才能被斜盒表达出来。
-            // 体数量（每样品 ~12 个）与 raycast 成本是 P1 的专题。
-            for (size_t k = 0; k + 1 < p.l.size(); ++k) {
-                const int mi = p.material[k];
+            // 一格至少一个静态体：camber/倾角只有这样才能被斜盒表达出来。
+            // 体数量（每样品 ~10 个）与合并是 V4-P1 的专题。
+            for (int k = 0; k < kBandQuadCount; ++k) {
+                const int mi = prev.material[ProfileQuadBand(k)];
                 if (mi < 0 || static_cast<size_t>(mi) >= materials_.size()) continue;
                 const Material& mat = materials_[static_cast<size_t>(mi)];
 
-                const Vec3 a = OnSample(s0, p.latA[k], p.dhA[k]);
-                const Vec3 b = OnSample(s0, p.latA[k + 1], p.dhA[k + 1]);
-                const Vec3 cc = OnSample(s1, p.latB[k], p.dhB[k]);
-                const Vec3 d = OnSample(s1, p.latB[k + 1], p.dhB[k + 1]);
+                const Vec3 a = OnSample(s0, prev.lateral[k], prev.dh[k]);
+                const Vec3 b = OnSample(s0, prev.lateral[k + 1], prev.dh[k + 1]);
+                const Vec3 cc = OnSample(s1, cur.lateral[k], cur.dh[k]);
+                const Vec3 d = OnSample(s1, cur.lateral[k + 1], cur.dh[k + 1]);
                 const Vec3 lateralVec = b - a;
                 if (LengthSq(lateralVec) < 1e-6f) continue;
 
-                if (mat.surface == SurfaceClass::Wall) {
-                    EmitSlab(world, mat, {a, b, cc, d}, true);
-                    continue;
-                }
-
                 // 扭转量 = 双线性面与平面的最大偏离的两倍。
-                const float twist = std::fabs(p.dhA[k] + p.dhB[k + 1] - p.dhA[k + 1] - p.dhB[k]);
+                const float twist =
+                    std::fabs(prev.dh[k] + cur.dh[k + 1] - prev.dh[k + 1] - cur.dh[k]);
                 const int splits =
                     std::clamp(static_cast<int>(std::ceil(twist / kSlabPlanarTwist)), 1,
                                kMaxSlabSplits);
                 for (int s = 0; s < splits; ++s) {
-                    const float u0 = static_cast<float>(s) / static_cast<float>(splits);
-                    const float u1 = static_cast<float>(s + 1) / static_cast<float>(splits);
-                    const Vec3 p0 = a + lateralVec * u0;
-                    const Vec3 p1 = a + lateralVec * u1;
-                    const Vec3 q0 = cc + (d - cc) * u0;
-                    const Vec3 q1 = cc + (d - cc) * u1;
-                    EmitSlab(world, mat, {p0, p1, q0, q1}, false);
+                    const float w0 = static_cast<float>(s) / static_cast<float>(splits);
+                    const float w1 = static_cast<float>(s + 1) / static_cast<float>(splits);
+                    const Vec3 p0 = a + lateralVec * w0;
+                    const Vec3 p1 = a + lateralVec * w1;
+                    const Vec3 q0 = cc + (d - cc) * w0;
+                    const Vec3 q1 = cc + (d - cc) * w1;
+                    EmitSlab(world, mat, {p0, p1, q0, q1});
                 }
             }
+            prev = cur;
+        }
+    }
+
+    // 墙/护栏：与网格同一份 WallStrip，所以看到的墙和撞到的墙是同一个。
+    for (const WallStrip& strip : wallStrips_) {
+        const int ci = strip.corridor;
+        const TrackCorridor& c = corridors_[static_cast<size_t>(ci)];
+        const size_t n = c.samples.size();
+        if (strip.material < 0 || static_cast<size_t>(strip.material) >= materials_.size()) {
+            continue;
+        }
+        const Material& mat = materials_[static_cast<size_t>(strip.material)];
+        const int edgeIndex = strip.left ? 0 : kBandBoundaryCount - 1;
+        const float sign = strip.left ? -1.f : 1.f;
+        for (size_t k = strip.firstSample; k < strip.lastSample && k < n; ++k) {
+            size_t j = k + 1;
+            if (j >= n) {
+                if (!c.closed) break;
+                j = 0;
+            }
+            const CrossProfile a = BandsAt(ci, c.samples[k].distance);
+            const CrossProfile b = BandsAt(ci, c.samples[j].distance);
+            if (!a.valid || !b.valid) continue;
+            const float innerA = a.lateral[edgeIndex] + sign * strip.offset;
+            const float innerB = b.lateral[edgeIndex] + sign * strip.offset;
+            EmitWallBody(world, mat,
+                         OnSample(c.samples[k], innerA, a.dh[edgeIndex]),
+                         OnSample(c.samples[k], innerA + sign * strip.thickness,
+                                  a.dh[edgeIndex]),
+                         OnSample(c.samples[j], innerB, b.dh[edgeIndex]),
+                         OnSample(c.samples[j], innerB + sign * strip.thickness,
+                                  b.dh[edgeIndex]),
+                         strip.height);
         }
     }
 }
