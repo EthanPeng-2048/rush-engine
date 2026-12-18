@@ -126,6 +126,11 @@ public:
     // 剖面最外折点离中线的横向距离（地形混合带宽、AI 走廊边界）。
     float ProfileReach(int corridorId, float distance) const;
 
+    // 地形在 (x,z) 的构建高度：走廊剖面**底下**一层薄壳，随横向距离向外平滑过渡
+    // 到作者地形。渲染构建器与门禁读同一份——"地形压在路面上"这类问题只能在这里
+    // 断言，看网格是看不出来的。
+    float TerrainHeightAt(float x, float z) const;
+
     void Render(IRenderer& renderer) const;
 
 private:
@@ -154,7 +159,14 @@ private:
         Vec3 position;
         Vec3 right;
         float reach = 0.f;
+        int section = 0;
     };
+
+    // 剖面在某个横向偏移处的高差（超出折点范围就取端点值）。
+    float ProfileDhAt(int section, float lateral) const;
+    // 作者地形高度柱的双线性插值（没有网格时返回 0）。
+    float GridHeightAt(float x, float z) const;
+    bool hasGrid() const { return gridX_.size() >= 2 && gridZ_.size() >= 2; }
 
     std::vector<TrackCorridor> corridors_;
     std::vector<CrossSection> sections_;   // Resample 时从 MapData 拷一份，Track 自足
@@ -163,6 +175,8 @@ private:
     std::vector<Draw> draws_;
     std::vector<TextureHandle> textures_;
     std::vector<TerrainRef> terrainRefs_;
+    // 地形高度柱在 Resample 时拷一份：TerrainHeightAt 要能独立算，不回头找 MapData。
+    std::vector<float> gridX_, gridZ_, gridY_;
     float spacing_ = 4.f;
     float totalLength_ = 0.f;
 };

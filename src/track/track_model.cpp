@@ -112,6 +112,9 @@ const TrackCorridor& Track::CorridorAt(int id) const {
 void Track::Resample(const MapData& map, float spacing) {
     corridors_.clear();
     terrainRefs_.clear();
+    gridX_ = map.gridX;
+    gridZ_ = map.gridZ;
+    gridY_ = map.gridY;
     sections_ = map.sections;
     materials_ = MaterialTable(map);
     spacing_ = spacing;
@@ -157,18 +160,33 @@ void Track::Resample(const MapData& map, float spacing) {
         const float total = cum.back();
         if (total < 1.f) continue;
 
-        // ---- 2. 按弧长等间距重采样 ----
+        // ---- 2. 按曲率自适应间距重采样 ----
+        // 固定间距在弯道上会把边线画成折线：R=45 m 用 4 m 间距，弦高 4.5 cm、每
+        // 4 m 拐 5°，真机上两侧路肩就是肉眼可见的锯齿。间距按"弦高 ≤ kSagitta"
+        // 定（step = 2*sqrt(2*R*sagitta)），直道仍然用 spacing 上限。
+        constexpr float kSagitta = 0.01f;   // m
+        constexpr float kMinStep = 1.5f;    // m，别让急弯把样品数炸掉
+        std::vector<float> denseCurv(dense.size(), 0.f);
+        for (size_t k = 1; k + 1 < dense.size(); ++k) {
+            const Vec3 f0 = dense[k].position - dense[k - 1].position;
+            const Vec3 f1 = dense[k + 1].position - dense[k].position;
+            const float l0 = Length(f0);
+            const float l1 = Length(f1);
+            if (l0 < 1e-5f || l1 < 1e-5f) continue;
+            const float angle = std::acos(Clampf(Dot(f0, f1) / (l0 * l1), -1.f, 1.f));
+            denseCurv[k] = angle / (0.5f * (l0 + l1));
+        }
+
         TrackCorridor c;
         c.name = src.name;
         c.closed = src.closed;
         c.terrainBlend = src.terrainBlend;
         c.length = total;
-        const int count = std::max(3, static_cast<int>(std::lround(total / spacing)));
-        c.spacing = total / static_cast<float>(count);
-        c.samples.resize(static_cast<size_t>(count));
+        std::vector<TrackSample> outSamples;
+        const size_t kMaxSamples = 200000;   // 保险：坏数据别把内存吃光
+        float target = 0.f;
         size_t idx = 1;
-        for (int k = 0; k < count; ++k) {
-            const float target = static_cast<float>(k) * c.spacing;
+        while (target < total - 1e-3f && outSamples.size() < kMaxSamples) {
             while (idx + 1 < cum.size() && cum[idx] < target) ++idx;
             const float segLen = cum[idx] - cum[idx - 1];
             const float u = segLen > 1e-6f ? (target - cum[idx - 1]) / segLen : 0.f;
@@ -176,8 +194,16 @@ void Track::Resample(const MapData& map, float spacing) {
             s.position = dense[idx - 1].position + (dense[idx].position - dense[idx - 1].position) * u;
             s.section = dense[idx - 1].section;
             s.distance = target;
-            c.samples[static_cast<size_t>(k)] = s;
+            outSamples.push_back(s);
+            const float curv = std::max(denseCurv[idx], denseCurv[idx - 1]);
+            const float radius = curv > 1e-6f ? 1.f / curv : 1e6f;
+            float step = 2.f * std::sqrt(2.f * radius * kSagitta);
+            step = std::clamp(step, kMinStep, spacing);
+            target += step;
         }
+        if (outSamples.size() < 3) continue;
+        c.samples = std::move(outSamples);
+        c.spacing = total / static_cast<float>(c.samples.size());   // 平均间距，只给窗口估算用
 
         // ---- 3. 切线 / 右向：用前后样品连线，避免段边界处的折角 ----
         const size_t n = c.samples.size();
@@ -200,8 +226,10 @@ void Track::Resample(const MapData& map, float spacing) {
                 f0.y = 0.f;
                 f1.y = 0.f;
                 if (LengthSq(f0) > 1e-8f && LengthSq(f1) > 1e-8f) {
-                    raw[k] = std::acos(Clampf(Dot(Normalize(f0), Normalize(f1)), -1.f, 1.f)) /
-                             std::max(c.spacing, 1e-3f);
+                    const size_t next = c.closed ? (k + 1) % n : std::min(k + 1, n - 1);
+                    const float local = std::max(c.samples[next].distance - c.samples[k].distance,
+                                                 1e-3f);
+                    raw[k] = std::acos(Clampf(Dot(Normalize(f0), Normalize(f1)), -1.f, 1.f)) / local;
                 }
             }
             for (size_t k = 0; k < n; ++k) {
@@ -231,7 +259,7 @@ void Track::Resample(const MapData& map, float spacing) {
                         reach = std::max(reach, std::fabs(p.lateral));
                     }
                 }
-                terrainRefs_.push_back({s.position, s.right, reach});
+                terrainRefs_.push_back({s.position, s.right, reach, s.section});
             }
         }
 
@@ -319,11 +347,23 @@ void Track::FindSample(const TrackCorridor& c, float distance, size_t& index, fl
     } else {
         d = Clampf(d, 0.f, c.length);
     }
-    size_t idx = static_cast<size_t>(d / c.spacing);
-    if (idx >= n) idx = n - 1;
-    index = idx;
-    t = c.spacing > 0.f ? (d - c.samples[idx].distance) / c.spacing : 0.f;
-    t = Clampf(t, 0.f, 1.f);
+    // 间距是自适应的（弯道加密），不能再按 d / spacing 取下标：二分找最后一个
+    // distance <= d 的样品，t 用该段自身的长度算。
+    size_t lo = 0;
+    size_t hi = n;   // 上界（开区间）：取 n-1 才能保证收尾段上的点归到最后一个样品
+    while (lo + 1 < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (c.samples[mid].distance <= d) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    index = lo;
+    const float d0 = c.samples[lo].distance;
+    const float d1 = (lo + 1 < n) ? c.samples[lo + 1].distance : c.length;
+    const float span = d1 - d0;
+    t = span > 1e-6f ? Clampf((d - d0) / span, 0.f, 1.f) : 0.f;
 }
 
 ProfileHit Track::ProfileAt(int corridorId, float distance, float lateral) const {
@@ -390,6 +430,87 @@ ProfileHit Track::ProfileAt(int corridorId, float distance, float lateral) const
     hit.height = height;
     hit.material = mat;
     return hit;
+}
+
+float Track::ProfileDhAt(int section, float lateral) const {
+    if (section < 0 || static_cast<size_t>(section) >= sections_.size()) return 0.f;
+    const std::vector<ProfilePoint>& pts = sections_[static_cast<size_t>(section)].points;
+    if (pts.empty()) return 0.f;
+    if (lateral <= pts.front().lateral) return pts.front().dh;
+    for (size_t k = 0; k + 1 < pts.size(); ++k) {
+        if (lateral <= pts[k + 1].lateral) {
+            const float span = pts[k + 1].lateral - pts[k].lateral;
+            const float t = span > 1e-6f ? (lateral - pts[k].lateral) / span : 0.f;
+            return Lerp(pts[k].dh, pts[k + 1].dh, t);
+        }
+    }
+    return pts.back().dh;
+}
+
+float Track::GridHeightAt(float x, float z) const {
+    if (!hasGrid()) return 0.f;
+    const size_t nx = gridX_.size(), nz = gridZ_.size();
+    if (gridY_.size() < nx * nz) return 0.f;
+    auto axis = [](const std::vector<float>& a, float v, size_t& i, float& t) {
+        if (a.size() < 2) {
+            i = 0;
+            t = 0.f;
+            return;
+        }
+        if (v <= a.front()) {
+            i = 0;
+            t = 0.f;
+            return;
+        }
+        if (v >= a.back()) {
+            i = a.size() - 2;
+            t = 1.f;
+            return;
+        }
+        size_t lo = 0;
+        while (lo + 2 < a.size() && a[lo + 1] <= v) ++lo;
+        const float span = a[lo + 1] - a[lo];
+        i = lo;
+        t = span > 1e-6f ? (v - a[lo]) / span : 0.f;
+    };
+    size_t ix = 0, iz = 0;
+    float tx = 0.f, tz = 0.f;
+    axis(gridX_, x, ix, tx);
+    axis(gridZ_, z, iz, tz);
+    const float h00 = gridY_[iz * nx + ix];
+    const float h10 = gridY_[iz * nx + std::min(ix + 1, nx - 1)];
+    const float h01 = gridY_[std::min(iz + 1, nz - 1) * nx + ix];
+    const float h11 = gridY_[std::min(iz + 1, nz - 1) * nx + std::min(ix + 1, nx - 1)];
+    return Lerp(Lerp(h00, h10, tx), Lerp(h01, h11, tx), tz);
+}
+
+float Track::TerrainHeightAt(float x, float z) const {
+    const float grid = GridHeightAt(x, z);
+    if (terrainRefs_.empty()) return grid;
+
+    const TerrainRef* best = nullptr;
+    float bestD2 = 1e30f;
+    for (const TerrainRef& r : terrainRefs_) {
+        const float dx = x - r.position.x;
+        const float dz = z - r.position.z;
+        const float d2 = dx * dx + dz * dz;
+        if (d2 < bestD2) {
+            bestD2 = d2;
+            best = &r;
+        }
+    }
+    if (!best) return grid;
+
+    // 关键：贴着路面走的是**剖面**高度，不是中线高度。用中线高度当基准的话，
+    // 剖面沉到中线以下的地方（沥青缓冲 −0.20、护栏基座 −0.26）地形就压在路面上，
+    // 从外面看是一圈咬进路肩的绿色三角齿。
+    const float lateral = (x - best->position.x) * best->right.x +
+                          (z - best->position.z) * best->right.z;
+    const float road = best->position.y + ProfileDhAt(best->section, lateral);
+    const float shell = road - 0.10f;   // 路面底下 10 cm 的一层薄壳
+    const float t = Clampf((std::fabs(lateral) - (best->reach + 4.f)) / 30.f, 0.f, 1.f);
+    const float s = t * t * (3.f - 2.f * t);
+    return Lerp(shell, grid, s);
 }
 
 float Track::ProfileReach(int corridorId, float distance) const {
@@ -470,8 +591,11 @@ float Track::ProjectDistance(int corridorId, const Vec3& worldPos, float hint) c
     };
     if (hint >= 0.f && c.length > 0.f) {
         const float h = c.closed ? std::fmod(hint, c.length) : Clampf(hint, 0.f, c.length);
-        const int center = static_cast<int>(h / c.spacing);
-        const int win = static_cast<int>(20.f / c.spacing) + 2;  // +-20 m
+        size_t centerIdx = 0;
+        float centerT = 0.f;
+        FindSample(c, h, centerIdx, centerT);
+        const int center = static_cast<int>(centerIdx);
+        const int win = static_cast<int>(20.f / std::max(c.spacing, 0.5f)) + 2;  // +-20 m
         for (int k = -win; k <= win; ++k) {
             int idx = center + k;
             if (c.closed) {
@@ -512,8 +636,10 @@ float Track::ProjectDistance(int corridorId, const Vec3& worldPos, float hint) c
     };
     project(best - 1, best, false);
     project(best, best + 1, false);
-    if (c.closed && best == 0) project(n - 1, 0, true);
-    if (c.closed && best == n - 1) project(n - 1, 0, true);
+    // 闭环的收尾段始终参与候选：赛道末端的点，最近**样品**可能是 n-2（几何上确实
+    // 更近），但点本身落在 n-1 -> 0 那一段上，只在 best==0 / best==n-1 时试收尾段
+    // 会把它钳在段末，进度直接差出 2 m。
+    if (c.closed) project(n - 1, 0, true);
     return out;
 }
 

@@ -24,8 +24,8 @@ constexpr float kWallHeight = 1.2f;
 // 与 Track::BuildCollision 的细分规则保持一致（数值相同、含义相同）。
 constexpr float kStripPlanarTwist = 0.005f;
 constexpr int kMaxStripSplits = 96;
-constexpr float kTerrainInner = 62.f;
-constexpr float kTerrainOuter = 115.f;
+// 地形分块尺度（米）：只在没有高度柱的地图上用作兜底网格步长。
+constexpr float kTerrainStep = 25.f;
 
 Color MaterialColor(const Material& m, float arcLength) {
     const float* src = m.color;
@@ -94,33 +94,10 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         }
     };
 
-    // 地形高度：高度柱 + 走廊混合（路两侧贴合路面，远处回到作者地形）。
+    // 地形高度：走廊剖面底下的薄壳 + 向外过渡到作者地形。算法在 Track 里
+    // （TerrainHeightAt），门禁读同一份，否则"地形压在路面上"只能在真机上看见。
     const bool hasGrid = map.gridX.size() >= 2 && map.gridZ.size() >= 2;
-    auto nearestRef = [&](float x, float z) {
-        float bestD2 = 1e30f;
-        float corridorY = 0.f;
-        for (const TerrainRef& r : terrainRefs_) {
-            const float dx = x - r.position.x;
-            const float dz = z - r.position.z;
-            const float d2 = dx * dx + dz * dz;
-            if (d2 < bestD2) {
-                bestD2 = d2;
-                corridorY = r.position.y;
-            }
-        }
-        return std::pair<float, float>{std::sqrt(bestD2 == 1e30f ? 0.f : bestD2), corridorY};
-    };
-    auto blendedHeight = [&](float x, float z) {
-        float h = map.TerrainHeight(x, z);
-        if (terrainRefs_.empty()) return h;
-        const auto [dist, corridorY] = nearestRef(x, z);
-        if (dist < kTerrainOuter) {
-            float t = Clampf((dist - kTerrainInner) / (kTerrainOuter - kTerrainInner), 0.f, 1.f);
-            t = t * t * (3.f - 2.f * t);
-            h = Lerp(corridorY - 0.12f, h, t);
-        }
-        return h;
-    };
+    auto blendedHeight = [&](float x, float z) { return TerrainHeightAt(x, z); };
 
     // ---------------- 条带 + 护栏 ----------------
     MeshChunker strips(kMaxVerts);
@@ -229,7 +206,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     if (hasGrid) {
         const Color grass{0.20f, 0.42f, 0.20f, 1.f};
         MeshChunker terrain(kMaxVerts);
-        const float step = 25.f;
+        const float step = kTerrainStep;
         const float minX = map.gridX.front(), maxX = map.gridX.back();
         const float minZ = map.gridZ.front(), maxZ = map.gridZ.back();
         const size_t cols = static_cast<size_t>((maxX - minX) / step) + 1;
