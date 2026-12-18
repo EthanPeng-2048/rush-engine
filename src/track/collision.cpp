@@ -185,7 +185,7 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
         const Material& mat = materials_[static_cast<size_t>(strip.material)];
         const int edgeIndex = strip.left ? 0 : kBandBoundaryCount - 1;
         const float sign = strip.left ? -1.f : 1.f;
-        for (size_t k = strip.firstSample; k < strip.lastSample && k < n; ++k) {
+        for (size_t k = strip.firstSegment; k <= strip.lastSegment && k < n; ++k) {
             size_t j = k + 1;
             if (j >= n) {
                 if (!c.closed) break;

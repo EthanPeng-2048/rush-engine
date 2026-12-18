@@ -23,8 +23,7 @@ const Vec3 kUp{0.f, 1.f, 0.f};
 // 与 Track::BuildCollision 的细分规则保持一致（数值相同、含义相同）。
 constexpr float kStripPlanarTwist = 0.005f;
 constexpr int kMaxStripSplits = 96;
-// 地形分块尺度（米）：只在没有高度柱的地图上用作兜底网格步长。
-constexpr float kTerrainStep = 25.f;
+
 
 Color MaterialColor(const Material& m, float arcLength) {
     const float* src = m.color;
@@ -75,6 +74,37 @@ void PushWallFace(MeshChunker& chunker, const Vec3& p0, const Vec3& p1, float he
 
 Vec3 OnSample(const TrackSample& s, float lateral, float dh) {
     return s.position + s.right * lateral + kUp * dh;
+}
+
+// 沿弧长把一格按材质的交替周期切开。颜色是烘在顶点上的，不切的话一格一色、
+// 条纹周期就跟着采样间距跑：直道上 4 m 一格几乎看不出变化，急弯里 1.5 m 一格
+// 变飞快 —— 真机上看就是"路肩条纹越靠弯里越密"。切开后周期只由 altPeriod 决定。
+void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
+                   const Vec3& d, const Vec3& normal, const Material& mat, float d0, float d1,
+                   float u0, float u1) {
+    const float period = mat.altPeriod;
+    const float span = d1 - d0;
+    if (!(period > 1e-3f) || std::fabs(span) < 1e-4f) {
+        PushQuad(chunker, a, b, c, d, normal, MaterialColor(mat, 0.5f * (d0 + d1)), u0, u1, d0, d1);
+        return;
+    }
+    // 切点 = 每个周期边界（最多 64 刀，防止坏材质把顶点数炸掉）。
+    float prev = d0;
+    float cut = (std::floor(std::min(d0, d1) / period) + 1.f) * period;
+    for (int guard = 0; guard < 64; ++guard) {
+        const bool done = (span > 0.f) ? (cut >= d1 - 1e-4f) : (cut <= d1 + 1e-4f);
+        if (done) break;
+        const float next = cut;
+        const float t0 = (prev - d0) / span;
+        const float t1 = (next - d0) / span;
+        PushQuad(chunker, a + (c - a) * t0, b + (d - b) * t0, a + (c - a) * t1, b + (d - b) * t1,
+                 normal, MaterialColor(mat, 0.5f * (prev + next)), u0, u1, prev, next);
+        prev = next;
+        cut += (span > 0.f) ? period : -period;
+    }
+    const float t0 = (prev - d0) / span;
+    PushQuad(chunker, a + (c - a) * t0, b + (d - b) * t0, c, d, normal,
+             MaterialColor(mat, 0.5f * (prev + d1)), u0, u1, prev, d1);
 }
 
 }  // namespace
@@ -130,7 +160,6 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                 const Vec3 cc = OnSample(s1, cur.lateral[k], cur.dh[k]);
                 const Vec3 d = OnSample(s1, cur.lateral[k + 1], cur.dh[k + 1]);
                 if (LengthSq(b - a) < 1e-8f) continue;
-                const Color color = MaterialColor(mat, s0.distance);
 
                 Vec3 normal = Normalize(Cross(b - a, cc - a));
                 if (normal.y < 0.f) normal = -normal;
@@ -146,17 +175,19 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                 for (int sIdx = 0; sIdx < splits; ++sIdx) {
                     const float w0 = static_cast<float>(sIdx) / static_cast<float>(splits);
                     const float w1 = static_cast<float>(sIdx + 1) / static_cast<float>(splits);
-                    PushQuad(strips, a + lateralVec * w0, a + lateralVec * w1, cc + farVec * w0,
-                             cc + farVec * w1, normal, color,
-                             (prev.lateral[k] - latLo) / latSpan,
-                             (prev.lateral[k + 1] - latLo) / latSpan, s0.distance, s1.distance);
+                    PushStripQuad(strips, a + lateralVec * w0, a + lateralVec * w1,
+                                  cc + farVec * w0, cc + farVec * w1, normal, mat, s0.distance,
+                                  s1.distance, (prev.lateral[k] - latLo) / latSpan,
+                                  (prev.lateral[k + 1] - latLo) / latSpan);
                 }
             }
             prev = cur;
         }
     }
 
-    // 墙/护栏：要素表 → 逐样品条带。墙底跟着该侧平台外沿的高度走。
+    // 墙/护栏：要素表 → 逐**段**条带（段 k = 样品 k → k+1，闭环最后一段回到 0）。
+    // 相邻两行墙共用一个边界段：按样品归属会在每行末尾丢一段，弯道上一整条
+    // 护栏就成了"一段一段断开"（真机症状）。
     for (const WallStrip& strip : wallStrips_) {
         const int ci = strip.corridor;
         const TrackCorridor& c = corridors_[static_cast<size_t>(ci)];
@@ -167,7 +198,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         const Material& mat = materials_[static_cast<size_t>(strip.material)];
         const int edgeIndex = strip.left ? 0 : kBandBoundaryCount - 1;
         const float sign = strip.left ? -1.f : 1.f;
-        for (size_t k = strip.firstSample; k < strip.lastSample && k < n; ++k) {
+        for (size_t k = strip.firstSegment; k <= strip.lastSegment && k < n; ++k) {
             size_t j = k + 1;
             if (j >= n) {
                 if (!c.closed) break;
@@ -242,7 +273,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     if (hasGrid) {
         const Color grass{0.20f, 0.42f, 0.20f, 1.f};
         MeshChunker terrain(kMaxVerts);
-        const float step = kTerrainStep;
+        const float step = kTerrainMeshStep;
         const float minX = map.gridX.front(), maxX = map.gridX.back();
         const float minZ = map.gridZ.front(), maxZ = map.gridZ.back();
         const size_t cols = static_cast<size_t>((maxX - minX) / step) + 1;

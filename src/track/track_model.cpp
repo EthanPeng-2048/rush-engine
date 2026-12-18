@@ -20,7 +20,14 @@ const Vec3 kUp{0.f, 1.f, 0.f};
 constexpr float kCorridorLayerTie = 0.5f;
 
 // 地形薄壳：路面剖面底下压多厚。写在这里而不是构建器里，门禁读同一份。
-constexpr float kTerrainShell = 0.10f;
+//
+// 这个值不是"好看"调出来的，是网格直边的弦高预算：地形是 kTerrainMeshStep 的
+// 格子，顶点都压在路面之下，但格子的直边会切进凹下去的路面（路拱、倾角、缓冲带
+// 的落差）。弦高 ≈ κ·h²/8，实测最坏 κ ≈ 0.004 /m：25 m 格子要 0.32 m 才够
+// （真机上就是"弯道外侧草地浮在路肩上"，实测冒头 0.22 m），10 m 格子只要 0.05 m。
+// 取 0.20 m 留 4 倍余量；代价是路肩外沿的草地比路面低 20 cm —— 路肩外本来就有
+// 这个落差，不是凹陷。
+constexpr float kTerrainShell = 0.20f;
 
 // Cubic Hermite with chord-length-bounded tangents (the road-spline standard):
 // the tangent at each knot is the neighbor-chord DIRECTION scaled to the
@@ -232,9 +239,13 @@ void Track::Resample(const MapData& map, float spacing) {
             for (const TrackSample& s : c.samples) {
                 const CrossProfile cp = EvaluateProfile(s.params, bands_);
                 float reach = 0.f;
-                for (float lat : cp.lateral) reach = std::max(reach, std::fabs(lat));
+                float lowDh = 0.f;
+                for (int k = 0; k < kBandBoundaryCount; ++k) {
+                    reach = std::max(reach, std::fabs(cp.lateral[k]));
+                    lowDh = std::min(lowDh, cp.dh[k]);
+                }
                 terrainRefs_.push_back(
-                    {s.position, s.right, reach, s.params.blend, cp, corridorId});
+                    {s.position, s.right, reach, s.params.blend, lowDh, corridorId});
             }
         }
 
@@ -252,24 +263,37 @@ void Track::ExpandWalls(const MapData& map) {
         const size_t n = c.samples.size();
         if (n < 3 || c.length <= 0.f) continue;
 
-        size_t first = n, last = 0;
-        for (size_t k = 0; k < n; ++k) {
-            const float u = c.samples[k].distance / c.length;
-            if (u + 1e-6f >= w.u0 && u - 1e-6f <= w.u1) {
-                first = std::min(first, k);
-                last = std::max(last, k);
+        // 归属按**段**判，不按样品判：段 k 是样品 k → k+1 那一段，取它中点的弧长
+        // 比例落在谁的区间里。按样品判会让相邻两行各丢最后一段——每行一个 ~2 m
+        // 的缺口，弯道上一整条赛道就成了"一段一段断开"的护栏（真机症状）。
+        int firstSeg = -1, lastSeg = -1;
+        const size_t segCount = c.closed ? n : n - 1;
+        for (size_t k = 0; k < segCount; ++k) {
+            const size_t j = (k + 1 < n) ? k + 1 : 0;
+            const float ua = c.samples[k].distance / c.length;
+            const float ub = (j == 0) ? 1.f : c.samples[j].distance / c.length;
+            const float uMid = 0.5f * (ua + ub);
+            if (uMid + 1e-6f >= w.u0 && uMid - 1e-6f <= w.u1) {
+                if (firstSeg < 0) firstSeg = static_cast<int>(k);
+                lastSeg = static_cast<int>(k);
             }
         }
-        if (first >= n) continue;
-        if (last <= first) {
-            // 区间短于一个采样间距：至少给它一段，否则这堵墙在几何里不存在。
-            if (first + 1 < n) {
-                last = first + 1;
-            } else if (first > 0) {
-                --first;
-            } else {
-                continue;
+        if (firstSeg < 0) {
+            // 区间短于一个采样段：找中点最近的那一段，别让这堵墙在几何里消失。
+            float bestErr = 1e30f;
+            for (size_t k = 0; k < segCount; ++k) {
+                const size_t j = (k + 1 < n) ? k + 1 : 0;
+                const float ua = c.samples[k].distance / c.length;
+                const float ub = (j == 0) ? 1.f : c.samples[j].distance / c.length;
+                const float uMid = 0.5f * (ua + ub);
+                const float target = 0.5f * (w.u0 + w.u1);
+                const float err = std::fabs(uMid - target);
+                if (err < bestErr) {
+                    bestErr = err;
+                    firstSeg = lastSeg = static_cast<int>(k);
+                }
             }
+            if (firstSeg < 0) continue;
         }
         for (int side = 0; side < 2; ++side) {
             const bool left = side == 0;
@@ -282,8 +306,9 @@ void Track::ExpandWalls(const MapData& map) {
             strip.height = w.height;
             strip.thickness = w.thickness;
             strip.offset = w.offset;
-            strip.firstSample = first;
-            strip.lastSample = last;
+            strip.firstSegment = static_cast<size_t>(firstSeg);
+            strip.lastSegment = static_cast<size_t>(lastSeg);
+            strip.wall = static_cast<int>(&w - map.walls.data());
             wallStrips_.push_back(strip);
         }
     }
@@ -434,25 +459,29 @@ float Track::TerrainHeightAt(float x, float z) const {
     auto lateralOf = [&](const TerrainRef& r) {
         return (x - r.position.x) * r.right.x + (z - r.position.z) * r.right.z;
     };
-    auto roadAt = [&](const TerrainRef& r, float lat) {
-        return r.position.y + SampleCrossProfile(r.profile, lat).dh;
-    };
+    auto roadAt = [&](const TerrainRef& r) { return r.position.y + r.lowDh; };
     const TerrainRef& best = terrainRefs_[bestIdx];
     // 地形必须待在**所有覆盖该点的剖面**之下，不能只跟最近样品：
     //  - 相邻样品的剖面是插值的，只取一个会在接缝处冒出几厘米；
     //  - 两条走廊可以并排而高度不同（pit 末端旁边就是主赛道缓冲带），最近样品
     //    完全可能属于另一条走廊。
-    float road = roadAt(best, lateralOf(best));
+    float road = roadAt(best);
     for (const TerrainRef& r : terrainRefs_) {
         const float lat = lateralOf(r);
         if (std::fabs(lat) > r.reach + 0.5f) continue;
-        road = std::min(road, roadAt(r, lat));
+        road = std::min(road, roadAt(r));
     }
-    // 外延：平台外沿以内是薄壳，外沿之外按作者给的 blend 长度 smoothstep 到远景。
+    // 外延：平台外沿以内是薄壳；外沿之外先平铺**一个格子宽**的平肩，再按作者给的
+    // blend 长度 smoothstep 到远景。
+    //
+    // 那个平肩不是装饰：地形格子是直的，一个格子跨在平台外沿上时，靠外那个顶点
+    // 已经被 smoothstep 抬起来了，格子的直边就会从路面里穿出来（真机上就是
+    // "弯道外侧的草地浮在路肩上"，实测 0.22 m）。平肩宽度取格子步长，跨界的格子
+    // 两端就都在薄壳高度上，直边不可能抬起来。
     const float lateral = std::fabs(lateralOf(best));
     const float shell = road - kTerrainShell;
     const float blend = std::max(best.blend, 1.f);
-    const float t = Clampf((lateral - best.reach) / blend, 0.f, 1.f);
+    const float t = Clampf((lateral - (best.reach + kTerrainMeshStep)) / blend, 0.f, 1.f);
     const float s = t * t * (3.f - 2.f * t);
     return Lerp(shell, grid, s);
 }

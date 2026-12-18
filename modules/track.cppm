@@ -84,8 +84,9 @@ private:
     std::vector<MeshData> chunks_;
 };
 
-// 一条展开成"逐样品"的墙：几何与碰撞共用同一份展开结果，所以看到的墙和撞到
+// 一条展开成"逐段"的墙：几何与碰撞共用同一份展开结果，所以看到的墙和撞到
 // 的墙是同一个东西（v3 里墙是剖面里的一段，才有护栏横穿路面）。
+// 段 k 是样品 k → k+1 那一段（闭环最后一段回到样品 0）。
 struct WallStrip {
     int corridor = 0;
     bool left = false;
@@ -93,14 +94,19 @@ struct WallStrip {
     float height = 1.1f;
     float thickness = 0.6f;
     float offset = 0.f;
-    size_t firstSample = 0;
-    size_t lastSample = 0;   // 含
+    size_t firstSegment = 0;
+    size_t lastSegment = 0;   // 含
+    int wall = -1;            // 来自 map.walls 的下标（门禁要按要素核对有没有丢段）
 };
 
 // 作者折点的弧长比例（0..1）：剖面关键帧的 u 与它必须是同一个数，否则作者把
 // 关键帧写在"第 12 个折点"上，运行时却落在别处。Resample 与 mapconv --upgrade
 // 都调这一个函数。
 std::vector<float> KnotFractions(const Corridor& corridor);
+
+// 地形网格步长（米）。构建器与"地形会不会压到路面上"的门禁读同一个数——
+// 顶点都压在剖面之下不代表三角形也一样，格子越粗直边越容易切进路面。
+constexpr float kTerrainMeshStep = 10.f;
 
 class Track {
 public:
@@ -183,7 +189,11 @@ private:
         Vec3 right;
         float reach = 0.f;
         float blend = 30.f;        // 该样品与远景地形的过渡长度
-        CrossProfile profile;      // 逐样品横断面（免去每个查询点重算 tan）
+        // 该样品横断面的**最低点**（相对中线）。地形基准用它，不用"该横向偏移处
+        // 的高度"：后者在路缘台阶、缓冲带坡度变化处有折点，10 m 网格的直边会从
+        // 折点上方切进路面（真机上就是"弯道外侧草地浮在路肩上"）。最低点沿 u 是
+        // 连续的，横向是常数，格子的直边永远压不出路面。
+        float lowDh = 0.f;
         int corridor = 0;
     };
 

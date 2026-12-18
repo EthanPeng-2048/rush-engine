@@ -32,8 +32,8 @@ std::vector<Material> DefaultMaterials() {
         // 5 gravel
         {"gravel", 0.50f, 0.f, {0.58f, 0.50f, 0.36f, 1.f}, {0.58f, 0.50f, 0.36f, 1.f}, 0.f,
          SurfaceClass::Gravel},
-        // 6 wall
-        {"wall", 0.55f, 0.12f, {0.75f, 0.76f, 0.78f, 1.f}, {0.75f, 0.76f, 0.78f, 1.f}, 0.f,
+        // 6 wall：8 m 一块的板块色差（与路肩同一个交替机制），近看能读出分块
+        {"wall", 0.55f, 0.12f, {0.75f, 0.76f, 0.78f, 1.f}, {0.63f, 0.64f, 0.67f, 1.f}, 8.f,
          SurfaceClass::Wall},
     };
 }

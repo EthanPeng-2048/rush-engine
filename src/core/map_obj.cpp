@@ -1,5 +1,6 @@
 module;
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -117,6 +118,7 @@ bool ParseObj(const std::string& objPath, ParsedMesh& out) {
 
     std::vector<float> rawPos, rawNrm, rawUv;
     std::map<std::array<int, 3>, uint32_t> cornerMap;
+    int faceIndex = 0;
     std::vector<std::array<int, 3>> faceCorners;
     std::map<std::string, MtlColor> materials;
     std::string currentMtl;
@@ -200,12 +202,47 @@ bool ParseObj(const std::string& objPath, ParsedMesh& out) {
             }
             if (faceCorners.size() < 3) return false;
 
+            // 没有 vn 的面按 Newell 法算这个面的法线。原来缺省塞 (0,1,0)，于是
+            // 屋顶斜面、侧墙全都按"朝上"着色：坡屋顶看起来像一块平的灰板，
+            // 真机上是"顶棚只有一侧看得出形状"。同一个顶点在不同面上法线不同，
+            // 所以缺 vn 时按**面**去重（角点键里带上虚拟法线号），得到平面着色。
+            float faceNrm[3] = {0.f, 1.f, 0.f};
+            {
+                double nx = 0.0, ny = 0.0, nz = 0.0;
+                for (size_t i = 0; i < faceCorners.size(); ++i) {
+                    const int ia = faceCorners[i][0] * 3;
+                    const int ib = faceCorners[(i + 1) % faceCorners.size()][0] * 3;
+                    if (ia + 2 >= static_cast<int>(rawPos.size()) ||
+                        ib + 2 >= static_cast<int>(rawPos.size())) {
+                        continue;
+                    }
+                    const double ax = rawPos[static_cast<size_t>(ia) + 0];
+                    const double ay = rawPos[static_cast<size_t>(ia) + 1];
+                    const double az = rawPos[static_cast<size_t>(ia) + 2];
+                    const double bx = rawPos[static_cast<size_t>(ib) + 0];
+                    const double by = rawPos[static_cast<size_t>(ib) + 1];
+                    const double bz = rawPos[static_cast<size_t>(ib) + 2];
+                    nx += (ay - by) * (az + bz);
+                    ny += (az - bz) * (ax + bx);
+                    nz += (ax - bx) * (ay + by);
+                }
+                const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (len > 1e-12) {
+                    faceNrm[0] = static_cast<float>(nx / len);
+                    faceNrm[1] = static_cast<float>(ny / len);
+                    faceNrm[2] = static_cast<float>(nz / len);
+                }
+            }
+            const int faceSlot = -2 - faceIndex;
+            ++faceIndex;
+
             // De-index and triangulate the fan against one shared vertex pool
             // so MeshData's single index stream stays valid.
             float rgb[3] = {1.f, 1.f, 1.f};
             materialColor(currentMtl, rgb);
             auto emit = [&](const std::array<int, 3>& c) -> uint32_t {
-                const auto found = cornerMap.find(c);
+                const std::array<int, 3> key{c[0], c[1], c[2] >= 0 ? c[2] : faceSlot};
+                const auto found = cornerMap.find(key);
                 if (found != cornerMap.end()) return found->second;
                 const uint32_t idx = static_cast<uint32_t>(out.positions.size() / 3);
                 const int vi = c[0] * 3;
@@ -218,9 +255,9 @@ bool ParseObj(const std::string& objPath, ParsedMesh& out) {
                     out.normals.push_back(rawNrm[ni + 1]);
                     out.normals.push_back(rawNrm[ni + 2]);
                 } else {
-                    out.normals.push_back(0.f);
-                    out.normals.push_back(1.f);
-                    out.normals.push_back(0.f);
+                    out.normals.push_back(faceNrm[0]);
+                    out.normals.push_back(faceNrm[1]);
+                    out.normals.push_back(faceNrm[2]);
                 }
                 const int ti = c[1] * 2;
                 if (c[1] >= 0 && ti + 1 < static_cast<int>(rawUv.size())) {
@@ -234,7 +271,7 @@ bool ParseObj(const std::string& objPath, ParsedMesh& out) {
                 out.colors.push_back(static_cast<uint8_t>(rgb[1] * 255.f + 0.5f));
                 out.colors.push_back(static_cast<uint8_t>(rgb[2] * 255.f + 0.5f));
                 out.colors.push_back(255);
-                cornerMap.emplace(c, idx);
+                cornerMap.emplace(key, idx);
                 return idx;
             };
 
