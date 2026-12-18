@@ -455,16 +455,23 @@ float Track::ProjectDistance(int corridorId, const Vec3& worldPos, float hint) c
     const TrackCorridor& c = corridors_[static_cast<size_t>(corridorId)];
     if (c.samples.empty()) return 0.f;
 
-    // Neighbourhood search around the hint: a car moves < 1 m per frame, so a
-    // small window finds the best sample for a fraction of the full-scan cost.
-    // The hint is only trusted when it lands within the window's reach.
+    // 1) 先找最近的样品。hint 给了就只在 ±20 m 窗口里找（一帧车移动不到 1 m），
+    //    窗口里找不到合适的再退回全量扫描。
+    const int n = static_cast<int>(c.samples.size());
+    int best = -1;
+    float bestErr = 1e30f;
+    auto consider = [&](int idx) {
+        const TrackSample& s = c.samples[static_cast<size_t>(idx)];
+        const float err = LengthSq(s.position - worldPos);
+        if (err < bestErr) {
+            bestErr = err;
+            best = idx;
+        }
+    };
     if (hint >= 0.f && c.length > 0.f) {
         const float h = c.closed ? std::fmod(hint, c.length) : Clampf(hint, 0.f, c.length);
         const int center = static_cast<int>(h / c.spacing);
         const int win = static_cast<int>(20.f / c.spacing) + 2;  // +-20 m
-        const int n = static_cast<int>(c.samples.size());
-        float bestErr = 1e30f;
-        float bestDist = hint;
         for (int k = -win; k <= win; ++k) {
             int idx = center + k;
             if (c.closed) {
@@ -472,26 +479,42 @@ float Track::ProjectDistance(int corridorId, const Vec3& worldPos, float hint) c
             } else if (idx < 0 || idx >= n) {
                 continue;
             }
-            const TrackSample& s = c.samples[static_cast<size_t>(idx)];
-            const float err = LengthSq(s.position - worldPos);
-            if (err < bestErr) {
-                bestErr = err;
-                bestDist = s.distance;
-            }
+            consider(idx);
         }
-        if (bestErr < 25.f * 25.f) return bestDist;
+        if (bestErr > 25.f * 25.f) best = -1;   // hint 太偏，别信它
+    }
+    if (best < 0) {
+        bestErr = 1e30f;
+        for (int idx = 0; idx < n; ++idx) consider(idx);
+        if (best < 0) return 0.f;
     }
 
-    float bestDist = 0.f;
-    float bestErr = 1e30f;
-    for (const TrackSample& s : c.samples) {
-        const float err = LengthSq(s.position - worldPos);
-        if (err < bestErr) {
-            bestErr = err;
-            bestDist = s.distance;
+    // 2) 再投影到相邻两条线段上。只返回最近样品的距离会把进度量化到采样间距
+    //    （4 m）—— 圈速计时在 80 m/s 下就是 50 ms 的误差，所以这一步不是精度洁癖。
+    float out = c.samples[static_cast<size_t>(best)].distance;
+    float outErr = 1e30f;
+    // wrap=true 是闭环的收尾段（最后一个样品 -> 第一个样品），它的终点距离是
+    // 走廊总长，不是 samples[0].distance（0），否则插值出来的进度会倒着走。
+    auto project = [&](int ia, int ib, bool wrap) {
+        if (ia < 0 || ib < 0 || ia >= n || ib >= n) return;
+        const TrackSample& a = c.samples[static_cast<size_t>(ia)];
+        const TrackSample& b = c.samples[static_cast<size_t>(ib)];
+        const float endDist = wrap ? c.length : b.distance;
+        const Vec3 ab = b.position - a.position;
+        const float len2 = LengthSq(ab);
+        const float t = len2 > 1e-8f ? Clampf(Dot(worldPos - a.position, ab) / len2, 0.f, 1.f) : 0.f;
+        const Vec3 foot = a.position + ab * t;
+        const float err = LengthSq(foot - worldPos);
+        if (err < outErr) {
+            outErr = err;
+            out = a.distance + (endDist - a.distance) * t;
         }
-    }
-    return bestDist;
+    };
+    project(best - 1, best, false);
+    project(best, best + 1, false);
+    if (c.closed && best == 0) project(n - 1, 0, true);
+    if (c.closed && best == n - 1) project(n - 1, 0, true);
+    return out;
 }
 
 bool Track::InZone(ZoneKind kind, float distance, int corridorId) const {
