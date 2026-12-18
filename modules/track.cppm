@@ -160,6 +160,7 @@ private:
         Vec3 right;
         float reach = 0.f;
         int section = 0;
+        int corridor = 0;
     };
 
     // 剖面在某个横向偏移处的高差（超出折点范围就取端点值）。

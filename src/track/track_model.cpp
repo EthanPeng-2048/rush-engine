@@ -259,7 +259,7 @@ void Track::Resample(const MapData& map, float spacing) {
                         reach = std::max(reach, std::fabs(p.lateral));
                     }
                 }
-                terrainRefs_.push_back({s.position, s.right, reach, s.section});
+                terrainRefs_.push_back({s.position, s.right, reach, s.section, static_cast<int>(corridors_.size())});
             }
         }
 
@@ -488,27 +488,43 @@ float Track::TerrainHeightAt(float x, float z) const {
     const float grid = GridHeightAt(x, z);
     if (terrainRefs_.empty()) return grid;
 
-    const TerrainRef* best = nullptr;
+    size_t bestIdx = terrainRefs_.size();
     float bestD2 = 1e30f;
-    for (const TerrainRef& r : terrainRefs_) {
+    for (size_t k = 0; k < terrainRefs_.size(); ++k) {
+        const TerrainRef& r = terrainRefs_[k];
         const float dx = x - r.position.x;
         const float dz = z - r.position.z;
         const float d2 = dx * dx + dz * dz;
         if (d2 < bestD2) {
             bestD2 = d2;
-            best = &r;
+            bestIdx = k;
         }
     }
-    if (!best) return grid;
+    if (bestIdx >= terrainRefs_.size()) return grid;
 
     // 关键：贴着路面走的是**剖面**高度，不是中线高度。用中线高度当基准的话，
     // 剖面沉到中线以下的地方（沥青缓冲 −0.20、护栏基座 −0.26）地形就压在路面上，
     // 从外面看是一圈咬进路肩的绿色三角齿。
-    const float lateral = (x - best->position.x) * best->right.x +
-                          (z - best->position.z) * best->right.z;
-    const float road = best->position.y + ProfileDhAt(best->section, lateral);
+    auto lateralOf = [&](const TerrainRef& r) {
+        return (x - r.position.x) * r.right.x + (z - r.position.z) * r.right.z;
+    };
+    auto roadAt = [&](const TerrainRef& r, float lat) {
+        return r.position.y + ProfileDhAt(r.section, lat);
+    };
+    const TerrainRef& best = terrainRefs_[bestIdx];
+    // 地形必须待在**所有覆盖该点的剖面**之下，不能只跟最近样品：
+    //  - 相邻样品的剖面是混合的（§4.3），只取一个会在接缝处冒出几厘米；
+    //  - 两条走廊可以并排而高度不同（pit 末端旁边就是主赛道缓冲带，差 13 cm），
+    //    最近样品完全可能属于另一条走廊。
+    float road = roadAt(best, lateralOf(best));
+    for (const TerrainRef& r : terrainRefs_) {
+        const float lat = lateralOf(r);
+        if (std::fabs(lat) > r.reach + 0.5f) continue;
+        road = std::min(road, roadAt(r, lat));
+    }
+    const float lateral = lateralOf(best);
     const float shell = road - 0.10f;   // 路面底下 10 cm 的一层薄壳
-    const float t = Clampf((std::fabs(lateral) - (best->reach + 4.f)) / 30.f, 0.f, 1.f);
+    const float t = Clampf((std::fabs(lateral) - (best.reach + 4.f)) / 30.f, 0.f, 1.f);
     const float s = t * t * (3.f - 2.f * t);
     return Lerp(shell, grid, s);
 }
