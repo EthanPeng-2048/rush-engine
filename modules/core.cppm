@@ -182,7 +182,10 @@ struct Material {
 // 断面折线的一个折点：横向偏移 / 相对中线高差 / 材质。路拱、抬高的路缘、
 // 沥青缓冲、堤坡是同一个机制，左右不对称天然成立。
 struct ProfilePoint {
-    float lateral = 0.f;   // 米，+右 −左，中线为 0
+    // 米，中线为 0。正方向 = Cross(up, forward)（航向 +90° 偏航方向）：车头朝 +Z
+    // 时 +lateral 指向 +X，也就是车手的左手侧。左右不对称的作者源（缓冲/堤坡）
+    // 靠这个方向定侧，方向搞反整条赛道会镜像。
+    float lateral = 0.f;
     float dh = 0.f;        // 米，相对中线平面（负 = 下沉）
     int material = 0;      // Material 索引
 };

@@ -16,6 +16,9 @@ namespace {
 
 const Vec3 kUp{0.f, 1.f, 0.f};
 
+// CorridorIdAt 的两层判定容差：高度差在这个量级以内算"同一层"，改比横向偏移。
+constexpr float kCorridorLayerTie = 0.5f;
+
 // Cubic Hermite with chord-length-bounded tangents (the road-spline standard):
 // the tangent at each knot is the neighbor-chord DIRECTION scaled to the
 // segment length, so wildly different segment lengths (long straights next to
@@ -97,6 +100,13 @@ struct NormProfile {
 const TrackCorridor& Track::Main() const {
     static const TrackCorridor kEmpty;
     return corridors_.empty() ? kEmpty : corridors_.front();
+}
+
+const TrackCorridor& Track::CorridorAt(int id) const {
+    // 越界返回空走廊而不是崩溃：查询面是 L3 的日常路径，坏 id 不该是致命错误。
+    static const TrackCorridor kEmpty;
+    if (id < 0 || static_cast<size_t>(id) >= corridors_.size()) return kEmpty;
+    return corridors_[static_cast<size_t>(id)];
 }
 
 void Track::Resample(const MapData& map, float spacing) {
@@ -492,6 +502,36 @@ bool Track::InZone(ZoneKind kind, float distance, int corridorId) const {
     return false;
 }
 
+int Track::CorridorIdAt(const Vec3& worldPos, float maxVerticalError) const {
+    int best = -1;
+    float bestError = maxVerticalError;
+    float bestLateral = 0.f;
+    for (int ci = 0; ci < static_cast<int>(corridors_.size()); ++ci) {
+        const TrackCorridor& c = corridors_[static_cast<size_t>(ci)];
+        if (c.samples.size() < 2) continue;
+        const float d = ProjectDistance(ci, worldPos);
+        size_t i = 0;
+        float t = 0.f;
+        FindSample(c, d, i, t);
+        (void)t;
+        const float lateral = Dot(worldPos - c.samples[i].position, c.samples[i].right);
+        const ProfileHit hit = ProfileAt(ci, d, lateral);
+        if (!hit.inside) continue;
+        const float error = std::fabs(worldPos.y - hit.height);
+        if (error > maxVerticalError) continue;
+        // 层高差明显时取更近的那一层（桥上桥下）；两层几乎共面（并排的 pit
+        // lane 与主赛道在接缝处）时才比横向偏移谁更靠近自己的中线。
+        const bool lower = best < 0 || error < bestError - kCorridorLayerTie;
+        const bool tie = best >= 0 && std::fabs(error - bestError) <= kCorridorLayerTie;
+        if (lower || (tie && std::fabs(hit.lateral) < bestLateral)) {
+            best = ci;
+            bestError = error;
+            bestLateral = std::fabs(hit.lateral);
+        }
+    }
+    return best;
+}
+
 int Track::SurfaceAt(const Vec3& worldPos, int corridorId) const {
     if (corridorId < 0 || static_cast<size_t>(corridorId) >= corridors_.size()) return -1;
     const TrackCorridor& c = corridors_[static_cast<size_t>(corridorId)];
@@ -534,9 +574,14 @@ float Track::ProjectDistance(const Vec3& worldPos, float hint) const {
 
 bool Track::InDrsZone(float distance) const { return InZone(ZoneKind::Drs, distance, 0); }
 
-Vec3 Track::ForwardAt(float distance) const {
-    if (corridors_.empty() || Main().samples.empty()) return {0.f, 0.f, 1.f};
-    const TrackCorridor& c = Main();
+Vec3 Track::ForwardAt(float distance) const { return ForwardAt(0, distance); }
+
+Vec3 Track::ForwardAt(int corridorId, float distance) const {
+    if (corridorId < 0 || static_cast<size_t>(corridorId) >= corridors_.size()) {
+        return {0.f, 0.f, 1.f};
+    }
+    const TrackCorridor& c = corridors_[static_cast<size_t>(corridorId)];
+    if (c.samples.empty()) return {0.f, 0.f, 1.f};
     size_t i = 0;
     float t = 0.f;
     FindSample(c, distance, i, t);
@@ -544,6 +589,11 @@ Vec3 Track::ForwardAt(float distance) const {
     const size_t j = (i + 1 < c.samples.size()) ? i + 1 : (c.closed ? 0 : i);
     if (j != i) forward = Normalize(c.samples[i].forward * (1.f - t) + c.samples[j].forward * t);
     return LengthSq(forward) > 1e-8f ? forward : Vec3{0.f, 0.f, 1.f};
+}
+
+Quat Track::RotationAt(int corridorId, float distance) const {
+    const Vec3 fwd = ForwardAt(corridorId, distance);
+    return Quat::FromAxisAngle(kUp, std::atan2(fwd.x, fwd.z));
 }
 
 void Track::Build(const MapData& map, IPhysicsWorld& world, IRenderer& renderer) {

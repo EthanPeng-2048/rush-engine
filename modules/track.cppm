@@ -105,17 +105,24 @@ public:
     bool InDrsZone(float distance) const;
     Vec3 StartPosition(int gridSlot) const;
     Quat StartRotation() const;
+    // 任意走廊上某弧长处的朝向（pit / 桥面一样用）。StartRotation 只服务发车格，
+    // 它取的是"终点前 8 m"的切线，别拿它给别的走廊摆车。
+    Quat RotationAt(int corridorId, float distance) const;
 
     // ---- 多走廊 / 几何查询 ----
     int CorridorCount() const { return static_cast<int>(corridors_.size()); }
     const TrackCorridor& CorridorAt(int id) const;
     Vec3 PositionAt(int corridorId, float distance) const;
+    Vec3 ForwardAt(int corridorId, float distance) const;
     float CurvatureAt(int corridorId, float distance) const;
     float ProjectDistance(int corridorId, const Vec3& pos, float hint = -1.f) const;
     bool InZone(ZoneKind kind, float distance, int corridorId = 0) const;
     ProfileHit ProfileAt(int corridorId, float distance, float lateral) const;
     // 命中点的材质索引；-1 = 不在任何走廊的剖面范围内。
     int SurfaceAt(const Vec3& worldPos, int corridorId = 0) const;
+    // 点落在哪个走廊上（主赛道 0 / pit lane 1 / 桥上桥下…）。多层道路靠"与
+    // 该层剖面表面的高度差最小"区分；返回 -1 = 不在任何走廊剖面范围内。
+    int CorridorIdAt(const Vec3& worldPos, float maxVerticalError = 2.0f) const;
     // 剖面最外折点离中线的横向距离（地形混合带宽、AI 走廊边界）。
     float ProfileReach(int corridorId, float distance) const;
 

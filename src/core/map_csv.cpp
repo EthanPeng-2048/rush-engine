@@ -18,7 +18,8 @@ module rush.engine.core;
 // (.rushmap) only — this file exists so the converter can share MapData.
 //
 // Layout: docs/track-v3.md §9.1 — track.csv rows `x, z, y, profile[, corridor
-// [, closed]]` plus sections/materials/markings/props/zones/environment/terrain
+// [, closed[, terrain_blend]]]` plus
+// sections/materials/markings/props/zones/environment/terrain
 // and optional props/<name>.obj meshes.
 
 namespace apex {
@@ -179,7 +180,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
             const std::vector<std::string> f = SplitCsv(line);
             if (f.size() < 4) continue;
 
-            // row: x, z, y, profile[, corridor[, closed]]
+            // row: x, z, y, profile[, corridor[, closed[, terrain_blend]]]
             if (map.sections.empty()) {
                 Fail("track.csv: v3 行引用了剖面但目录里没有 sections.csv");
                 return MapData{};
@@ -197,6 +198,8 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
                 Corridor c;
                 c.name = corridorName;
                 if (f.size() >= 6 && !f[5].empty()) c.closed = std::stof(f[5]) != 0.f;
+                // 第 7 列 terrain_blend=0：这条走廊不参与地形混合（上跨桥 / 隧道）。
+                if (f.size() >= 7 && !f[6].empty()) c.terrainBlend = std::stof(f[6]) != 0.f;
                 ci = static_cast<int>(map.corridors.size());
                 corridorIndex[corridorName] = ci;
                 map.corridors.push_back(std::move(c));
