@@ -221,6 +221,10 @@ public:
     // 用私有 world 跑。只在新建/Dispose 后的 Track 上有效（体是累加的）。
     void BuildOffline(const MapData& map, IPhysicsWorld& world);
 
+    // 只做重采样 + 细分，不建碰撞体也不出网格（V4-P3）：`mapconv --preview` 要
+    // 报"哪里的细分不够"，不该为了一个数值去造一个物理世界。Cells() 之后可用。
+    void BuildTessellation(const MapData& map);
+
     // 主线程的一半：生成并上传渲染网格（渲染器非线程安全）。
     void BuildMeshes(const MapData& map, IRenderer& renderer);
 

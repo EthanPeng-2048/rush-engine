@@ -1070,6 +1070,8 @@ void Track::BuildOffline(const MapData& map, IPhysicsWorld& world) {
     BuildCollision(map, world);
 }
 
+void Track::BuildTessellation(const MapData& map) { Resample(map, 4.f); }
+
 void Track::BuildMeshes(const MapData& map, IRenderer& renderer) {
     BuildGeometry(map, renderer);
 }
