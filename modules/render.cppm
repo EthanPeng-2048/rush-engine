@@ -97,6 +97,10 @@ public:
     virtual void EndFrame() = 0;
 
     virtual void SetCamera(const CameraDesc& camera) = 0;
+    // 天光（V4-P4）：天空渐变、雾、方向光与环环境色都从这一份 Environment 来。
+    // 后端各自决定怎么用（raylib 画渐变 + 着色器加雾；headless 只记下来给门禁读），
+    // 但数据只有一个真源——地图作者写的 environment.csv。
+    virtual void SetEnvironment(const Environment& environment) = 0;
     virtual int ScreenWidth() const = 0;
     virtual int ScreenHeight() const = 0;
 
@@ -154,6 +158,7 @@ public:
     void EndScene() override;
     void EndFrame() override;
     void SetCamera(const CameraDesc& camera) override;
+    void SetEnvironment(const Environment& environment) override;
     int ScreenWidth() const override;
     int ScreenHeight() const override;
     void ApplyVideo(const VideoConfig& video) override;
@@ -179,6 +184,9 @@ public:
     // Headless gates: the meshes this backend was handed (it keeps its own copy).
     // 绕序这类只在真机上才看得出的问题，门禁得能从这份数据里查。
     const std::unordered_map<MeshHandle, MeshData>& Meshes() const { return meshes_; }
+    // 最近一次 SetEnvironment 收到的那份（门禁据此断言"天光确实来自地图"）。
+    const Environment& AppliedEnvironment() const { return environment_; }
+    bool EnvironmentSet() const { return environmentSet_; }
 
     // Debug capture: record DrawMesh calls so the composed scene can be
     // exported (DumpObj) and inspected without a GPU/window.
@@ -207,6 +215,8 @@ private:
     };
     std::unordered_map<TextureHandle, OwnedTexture> textures_;
     std::vector<DrawCmd> draws_;
+    Environment environment_;
+    bool environmentSet_ = false;
     bool closeRequested_ = false;
 };
 
@@ -228,6 +238,7 @@ public:
     void EndScene() override;
     void EndFrame() override;
     void SetCamera(const CameraDesc& camera) override;
+    void SetEnvironment(const Environment& environment) override;
     int ScreenWidth() const override;
     int ScreenHeight() const override;
     void ApplyVideo(const VideoConfig& video) override;

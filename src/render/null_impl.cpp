@@ -29,6 +29,11 @@ void NullBackend::EndScene() {}
 void NullBackend::EndFrame() {}
 
 void NullBackend::SetCamera(const CameraDesc&) {}
+
+void NullBackend::SetEnvironment(const Environment& environment) {
+    environment_ = environment;
+    environmentSet_ = true;
+}
 int NullBackend::ScreenWidth() const { return width_; }
 int NullBackend::ScreenHeight() const { return height_; }
 

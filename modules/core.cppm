@@ -366,14 +366,18 @@ struct PropInstance {
 
 // 一条赛道一种天光：清屏渐变 / 雾 / 方向光都从这里取。
 struct Environment {
-    float skyTop[3] = {0.f, 0.f, 0.f};
-    float skyBottom[3] = {0.f, 0.f, 0.f};
-    float fogColor[3] = {0.6f, 0.7f, 0.8f};
-    float fogDensity = 0.f;            // 0 = 无雾
-    float sunDir[3] = {0.4f, 0.8f, 0.2f};
+    float skyTop[3] = {0.35f, 0.55f, 0.82f};
+    float skyBottom[3] = {0.80f, 0.87f, 0.93f};
+    float fogColor[3] = {0.78f, 0.83f, 0.88f};
+    float fogDensity = 0.0012f;        // 0 = 无雾
+    float sunDir[3] = {0.42f, 0.78f, 0.22f};   // 光行进的方向
     float sunIntensity = 1.f;
     float ambient[3] = {0.30f, 0.33f, 0.37f};
 };
+
+// 作者没写 environment.csv 时的天光（V4-P4）。渲染端与工具读同一份：以前"没有
+// environment"意味着清屏色写死在渲染后端里，于是同一张图在门禁与真机上不是一种光。
+Environment DefaultEnvironment();
 
 // Key-value config persisted next to the EXE as config.rushconf (KVRec).
 // Section/key API is unchanged for game code; storage is KVRec under the hood.

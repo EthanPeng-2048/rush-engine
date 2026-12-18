@@ -1,5 +1,6 @@
 module;
 #include <algorithm>
+#include <cstdio>
 #include <unordered_map>
 #include <string>
 #include <vector>
@@ -57,6 +58,9 @@ uniform vec3 viewPos;
 uniform vec3 lightDir;
 uniform vec3 lightColor;
 uniform float lightIntensity;
+uniform vec3 ambientColor;
+uniform vec3 fogColor;
+uniform float fogDensity;
 out vec4 finalColor;
 void main() {
     vec4 texColor = texture(texture0, fragTexCoord) * fragColor * colDiffuse;
@@ -66,10 +70,12 @@ void main() {
     vec3 V = normalize(viewPos - fragPos);
     vec3 H = normalize(L + V);
     float spec = pow(max(dot(N, H), 0.0), 40.0);
-    vec3 ambient = vec3(0.30, 0.33, 0.37);
-    vec3 lighting = ambient + diff * lightColor * lightIntensity;
+    vec3 lighting = ambientColor + diff * lightColor * lightIntensity;
     vec3 color = texColor.rgb * lighting + spec * lightColor * lightIntensity * 0.5;
-    finalColor = vec4(color, texColor.a);
+    float fogDist = length(viewPos - fragPos);
+    float fogAmount = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);
+    vec3 fogged = mix(color, fogColor, clamp(fogAmount, 0.0, 1.0));
+    finalColor = vec4(fogged, texColor.a);
 }
 )GLSL";
 #else
@@ -104,6 +110,9 @@ uniform vec3 viewPos;
 uniform vec3 lightDir;
 uniform vec3 lightColor;
 uniform float lightIntensity;
+uniform vec3 ambientColor;
+uniform vec3 fogColor;
+uniform float fogDensity;
 out vec4 finalColor;
 void main() {
     vec4 texColor = texture(texture0, fragTexCoord) * fragColor * colDiffuse;
@@ -113,18 +122,87 @@ void main() {
     vec3 V = normalize(viewPos - fragPos);
     vec3 H = normalize(L + V);
     float spec = pow(max(dot(N, H), 0.0), 40.0);
-    vec3 ambient = vec3(0.30, 0.33, 0.37);
-    vec3 lighting = ambient + diff * lightColor * lightIntensity;
+    vec3 lighting = ambientColor + diff * lightColor * lightIntensity;
     vec3 color = texColor.rgb * lighting + spec * lightColor * lightIntensity * 0.5;
-    finalColor = vec4(color, texColor.a);
+    float fogDist = length(viewPos - fragPos);
+    float fogAmount = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);
+    vec3 fogged = mix(color, fogColor, clamp(fogAmount, 0.0, 1.0));
+    finalColor = vec4(fogged, texColor.a);
 }
 )GLSL";
 #endif
 
-// Directional key light shared by all lit materials (soft afternoon sun).
-constexpr float kLightDir[3] = {0.45f, 0.8f, 0.35f};   // direction light travels
-constexpr float kLightColor[3] = {1.0f, 0.97f, 0.92f};
-constexpr float kLightIntensity = 0.95f;
+// 顶点色路径的着色器（V4-P4）：路面的颜色是烘在顶点里的，不能加方向光（墙的
+// 竖直面会立刻黑掉一半），但雾必须**对整场生效**——否则远处的地形在雾里、脚下
+// 的路不在，看上去像两套场景。所以这里只做 "顶点色 * tint + 雾"。
+#if defined(__EMSCRIPTEN__)
+constexpr const char* kColorVert = R"GLSL(#version 300 es
+precision highp float;
+in vec3 vertexPosition;
+in vec3 vertexNormal;
+in vec4 vertexColor;
+uniform mat4 mvp;
+uniform mat4 matModel;
+out vec4 fragColor;
+out vec3 fragPos;
+void main() {
+    fragColor = vertexColor;
+    fragPos = (matModel * vec4(vertexPosition, 1.0)).xyz;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+)GLSL";
+constexpr const char* kColorFrag = R"GLSL(#version 300 es
+precision highp float;
+in vec4 fragColor;
+in vec3 fragPos;
+uniform vec4 colDiffuse;
+uniform vec3 viewPos;
+uniform vec3 fogColor;
+uniform float fogDensity;
+out vec4 finalColor;
+void main() {
+    vec3 color = fragColor.rgb * colDiffuse.rgb;
+    float fogDist = length(viewPos - fragPos);
+    float fogAmount = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);
+    finalColor = vec4(mix(color, fogColor, clamp(fogAmount, 0.0, 1.0)),
+                      fragColor.a * colDiffuse.a);
+}
+)GLSL";
+#else
+constexpr const char* kColorVert = R"GLSL(#version 330
+in vec3 vertexPosition;
+in vec3 vertexNormal;
+in vec4 vertexColor;
+uniform mat4 mvp;
+uniform mat4 matModel;
+out vec4 fragColor;
+out vec3 fragPos;
+void main() {
+    fragColor = vertexColor;
+    fragPos = (matModel * vec4(vertexPosition, 1.0)).xyz;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+)GLSL";
+constexpr const char* kColorFrag = R"GLSL(#version 330
+in vec4 fragColor;
+in vec3 fragPos;
+uniform vec4 colDiffuse;
+uniform vec3 viewPos;
+uniform vec3 fogColor;
+uniform float fogDensity;
+out vec4 finalColor;
+void main() {
+    vec3 color = fragColor.rgb * colDiffuse.rgb;
+    float fogDist = length(viewPos - fragPos);
+    float fogAmount = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);
+    finalColor = vec4(mix(color, fogColor, clamp(fogAmount, 0.0, 1.0)),
+                      fragColor.a * colDiffuse.a);
+}
+)GLSL";
+#endif
+
+// 方向光与环环境色由地图的 Environment 决定（V4-P4）；这里只留一个兜底。
+constexpr float kDefaultLightColor[3] = {1.0f, 0.97f, 0.92f};
 
 ::Color ToRaylib(const Color& c) {
     return {static_cast<unsigned char>(Clampf(c.r, 0.f, 1.f) * 255.f),
@@ -168,8 +246,15 @@ struct RaylibBackend::Impl {
     MeshHandle nextMesh = 1;
     TextureHandle nextTexture = 1;
     ::Shader litShader{};
+    ::Shader colorShader{};
     int litViewPosLoc = -1;
+    int colorViewPosLoc = -1;
     bool shadows = true;
+    Environment env;            // 最近一次 SetEnvironment 收到的那份
+    bool envSet = false;
+    // 当前帧要推给两个着色器的 uniform（BeginScene 设置一次）。
+    float fogColor[3] = {0.62f, 0.74f, 0.86f};
+    float fogDensity = 0.f;
 };
 
 RaylibBackend::~RaylibBackend() {
@@ -207,6 +292,16 @@ bool RaylibBackend::Init(int width, int height, const std::string& title) {
     // embedded GLSL so no shader files must ship (Web + desktop).
     impl_->litShader = LoadShaderFromMemory(kLitVert, kLitFrag);
     impl_->litViewPosLoc = GetShaderLocation(impl_->litShader, "viewPos");
+    impl_->colorShader = LoadShaderFromMemory(kColorVert, kColorFrag);
+    impl_->colorViewPosLoc = GetShaderLocation(impl_->colorShader, "viewPos");
+    // 着色器编译失败时 raylib 只打一条 warning，然后 shader.id == 0：那种情况下
+    // 我们退回默认（无光照、无雾）着色器，画面还是能开，但天光不会生效。把这件事
+    // 说出来，免得"改了 environment.csv 没反应"变成一个谜。
+    if (impl_->litShader.id == 0 || impl_->colorShader.id == 0) {
+        std::fprintf(stderr, "render: 着色器编译失败（lit=%u color=%u），退回默认着色器："
+                             "方向光与雾不会生效\n",
+                     impl_->litShader.id, impl_->colorShader.id);
+    }
     return true;
 }
 
@@ -223,6 +318,7 @@ void RaylibBackend::Shutdown() {
     for (auto& [handle, texture] : impl_->textures) UnloadTexture(texture);
     impl_->textures.clear();
     if (impl_->litShader.id != 0) UnloadShader(impl_->litShader);
+    if (impl_->colorShader.id != 0) UnloadShader(impl_->colorShader);
     delete impl_;
     impl_ = nullptr;
     if (IsWindowReady()) CloseWindow();
@@ -234,8 +330,13 @@ bool RaylibBackend::ShouldClose() const {
 
 void RaylibBackend::BeginFrame() {
     ::BeginDrawing();
-    // Sky blue so the grass/track read like an outdoor circuit.
-    ::ClearBackground({132, 186, 230, 255});
+    // 天空 = Environment 的渐变（V4-P4）。P4 之前这里是一句写死的 ClearBackground，
+    // 于是 environment.csv 里的 sky_top/sky_bottom 只被解析、从没上过屏。
+    const Environment& e = impl_->env;
+    const ::Color top = ToRaylib(Color{e.skyTop[0], e.skyTop[1], e.skyTop[2], 1.f});
+    const ::Color bottom = ToRaylib(Color{e.skyBottom[0], e.skyBottom[1], e.skyBottom[2], 1.f});
+    ::ClearBackground(bottom);
+    ::DrawRectangleGradientV(0, 0, ::GetScreenWidth(), ::GetScreenHeight(), top, bottom);
 }
 
 void RaylibBackend::BeginScene() {
@@ -243,18 +344,33 @@ void RaylibBackend::BeginScene() {
     // Push the shared lit-material uniforms for this frame. SetShaderValue
     // writes to the currently-bound program, so bind the lit shader first; the
     // values persist on the program and DrawMesh's textured path reuses them.
-    if (impl_->litShader.id != 0) {
-        ::BeginShaderMode(impl_->litShader);
+    // 两个着色器吃到同一份天光：方向光/强度/环环境色给 lit，雾两边都给。
+    auto pushCommon = [&](::Shader& shader, int viewPosLoc) {
+        if (shader.id == 0) return;
         const ::Vector3 camPos = impl_->camera.position;
-        SetShaderValue(impl_->litShader, impl_->litViewPosLoc, &camPos, SHADER_UNIFORM_VEC3);
+        SetShaderValue(shader, viewPosLoc, &camPos, SHADER_UNIFORM_VEC3);
+        SetShaderValue(shader, GetShaderLocation(shader, "fogColor"), &impl_->fogColor[0],
+                       SHADER_UNIFORM_VEC3);
+        SetShaderValue(shader, GetShaderLocation(shader, "fogDensity"), &impl_->fogDensity,
+                       SHADER_UNIFORM_FLOAT);
+    };
+    ::BeginShaderMode(impl_->litShader);
+    pushCommon(impl_->litShader, impl_->litViewPosLoc);
+    if (impl_->litShader.id != 0) {
         SetShaderValue(impl_->litShader, GetShaderLocation(impl_->litShader, "lightDir"),
-                       &kLightDir[0], SHADER_UNIFORM_VEC3);
+                       &impl_->env.sunDir[0], SHADER_UNIFORM_VEC3);
+        const float intensity = impl_->env.sunIntensity;
         SetShaderValue(impl_->litShader, GetShaderLocation(impl_->litShader, "lightColor"),
-                       &kLightColor[0], SHADER_UNIFORM_VEC3);
+                       &kDefaultLightColor[0], SHADER_UNIFORM_VEC3);
         SetShaderValue(impl_->litShader, GetShaderLocation(impl_->litShader, "lightIntensity"),
-                       &kLightIntensity, SHADER_UNIFORM_FLOAT);
-        ::EndShaderMode();
+                       &intensity, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(impl_->litShader, GetShaderLocation(impl_->litShader, "ambientColor"),
+                       &impl_->env.ambient[0], SHADER_UNIFORM_VEC3);
     }
+    ::EndShaderMode();
+    ::BeginShaderMode(impl_->colorShader);
+    pushCommon(impl_->colorShader, impl_->colorViewPosLoc);
+    ::EndShaderMode();
 }
 
 void RaylibBackend::EndScene() {
@@ -263,6 +379,14 @@ void RaylibBackend::EndScene() {
 
 void RaylibBackend::EndFrame() {
     ::EndDrawing();
+}
+
+void RaylibBackend::SetEnvironment(const Environment& environment) {
+    if (!impl_) return;
+    impl_->env = environment;
+    impl_->envSet = true;
+    for (int k = 0; k < 3; ++k) impl_->fogColor[k] = environment.fogColor[k];
+    impl_->fogDensity = std::max(environment.fogDensity, 0.f);
 }
 
 void RaylibBackend::SetCamera(const CameraDesc& camera) {
@@ -400,6 +524,10 @@ void RaylibBackend::DrawMesh(MeshHandle handle, const Transform& transform, cons
             model.materials[0].maps[MATERIAL_MAP_ALBEDO].texture = tit->second;
             switched = true;
         }
+    } else if (impl_->colorShader.id != 0) {
+        // 顶点色路径：只加雾，不打光（路面颜色是烘好的，打光会改变观感）。
+        model.materials[0].shader = impl_->colorShader;
+        switched = true;
     }
     DrawModel(model, {0.f, 0.f, 0.f}, 1.f, ToRaylib(tint));
     if (switched) {

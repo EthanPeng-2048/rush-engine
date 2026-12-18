@@ -1073,6 +1073,9 @@ void Track::BuildOffline(const MapData& map, IPhysicsWorld& world) {
 void Track::BuildTessellation(const MapData& map) { Resample(map, 4.f); }
 
 void Track::BuildMeshes(const MapData& map, IRenderer& renderer) {
+    // 天光属于地图（V4-P4）：渲染端不再有写死的清屏色、方向光与环环境色。作者
+    // 没写 environment.csv 时用 DefaultEnvironment()，两侧读的是同一个函数。
+    renderer.SetEnvironment(map.hasEnvironment ? map.environment : DefaultEnvironment());
     BuildGeometry(map, renderer);
 }
 

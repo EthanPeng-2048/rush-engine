@@ -44,6 +44,27 @@ std::vector<Material> DefaultMaterials() {
     };
 }
 
+Environment DefaultEnvironment() {
+    // 数值就是 P4 之前写死在 raylib_impl 里的那套"午后晴":清屏色 132,186,230。
+    // 现在是数据，所以地图能改天光，渲染端不再有第二个真源。
+    Environment e;
+    e.skyTop[0] = 0.30f;
+    e.skyTop[1] = 0.52f;
+    e.skyTop[2] = 0.84f;
+    e.skyBottom[0] = 0.52f;
+    e.skyBottom[1] = 0.73f;
+    e.skyBottom[2] = 0.90f;
+    e.fogColor[0] = 0.62f;
+    e.fogColor[1] = 0.74f;
+    e.fogColor[2] = 0.86f;
+    e.fogDensity = 0.0009f;
+    e.sunDir[0] = 0.45f;
+    e.sunDir[1] = 0.80f;
+    e.sunDir[2] = 0.35f;
+    e.sunIntensity = 0.95f;
+    return e;
+}
+
 const std::vector<Material>& MaterialTable(const MapData& map) {
     static const std::vector<Material> kDefaults = DefaultMaterials();
     return map.materials.empty() ? kDefaults : map.materials;
