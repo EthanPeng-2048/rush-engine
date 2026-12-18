@@ -16,6 +16,12 @@ namespace {
 
 const Vec3 kUp{0.f, 1.f, 0.f};
 
+// 样品平面上的点：中线 + 横向偏移 + 相对中线的高差。网格、碰撞、细分三处都
+// 用这一个式子，横向偏移的符号搞反会让整条赛道镜像。
+Vec3 OnSample(const TrackSample& s, float lateral, float dh) {
+    return s.position + s.right * lateral + kUp * dh;
+}
+
 // CorridorIdAt 的两层判定容差：高度差在这个量级以内算"同一层"，改比横向偏移。
 constexpr float kCorridorLayerTie = 0.5f;
 
@@ -154,6 +160,38 @@ void Track::Resample(const MapData& map, float spacing) {
             denseCurv[k] = angle / (0.5f * (l0 + l1));
         }
 
+        // ---- 2b. 剖面场自己的弦高预算 ----
+        // 中线曲率只管得到"路往哪拐"，管不到"路的各条带沿 u 怎么变高"。剖面参数
+        // 在相邻关键帧之间是 smoothstep（二阶导最大 6ΔP/U²），间距 h 的线性插值
+        // 误差 ≈ h²·f''/8：测试赛道有一段路拱渐变实测被 4 m 间距抹平了 **3 cm**
+        // （网格、碰撞、门禁全都跟着那 3 cm 走，门禁里看不出来）。
+        //   h²·f''/8 ≤ kChordError  ⇒  h ≤ U·sqrt(4·kChordError/(3·ΔP))
+        // ΔP 取整条剖面上高差变化最大的那个边界，所以带上倾角/路缘/缓冲落差的
+        // 变化都算在里面。
+        std::vector<float> profileStep(src.profile.size(), 1e9f);
+        for (size_t q = 0; q + 1 < src.profile.size(); ++q) {
+            const float du = std::max(src.profile[q + 1].u - src.profile[q].u, 0.f) * total;
+            if (du < 1e-3f) continue;
+            const CrossProfile pa = EvaluateProfile(src.profile[q].params, bands_);
+            const CrossProfile pb = EvaluateProfile(src.profile[q + 1].params, bands_);
+            if (!pa.valid || !pb.valid) continue;
+            float dH = 0.f;
+            for (int k = 0; k < kBandBoundaryCount; ++k) {
+                dH = std::max(dH, std::fabs(pb.dh[k] - pa.dh[k]));
+            }
+            if (dH < 1e-4f) continue;
+            profileStep[q] = du * std::sqrt(2.f * kChordError / (3.f * dH));
+        }
+        auto profileSpacing = [&](float d) {
+            const float u = total > 0.f ? d / total : 0.f;
+            for (size_t q = 0; q + 1 < src.profile.size(); ++q) {
+                if (u >= src.profile[q].u && u <= src.profile[q + 1].u) {
+                    return profileStep[q];
+                }
+            }
+            return 1e9f;
+        };
+
         TrackCorridor c;
         c.name = src.name;
         c.closed = src.closed;
@@ -175,6 +213,12 @@ void Track::Resample(const MapData& map, float spacing) {
             const float radius = curv > 1e-6f ? 1.f / curv : 1e6f;
             float step = 2.f * std::sqrt(2.f * radius * kSagitta);
             step = std::clamp(step, kMinStep, spacing);
+            // 剖面场比路形变得快的地方（倾角/路拱/路缘的渐变段）按它自己的上限来，
+            // 但留 0.5 m 下限：坏数据（极端窄的间距）不该把样品数炸掉。
+            // 剖面场比路形变得快的地方（倾角/路拱/路缘/缓冲落差的渐变段）按它自己
+            // 的上限来；预算给 kChordError 的一半，另一半留给细分的扭转误差，
+            // 两者相加才是门禁核对的"真曲面 vs 碰撞面"。0.5 m 下限只是防坏数据。
+            step = std::min(step, std::max(profileSpacing(target), 0.5f));
             target += step;
         }
         if (outSamples.size() < 3) continue;
@@ -253,6 +297,136 @@ void Track::Resample(const MapData& map, float spacing) {
     }
     totalLength_ = Main().length;
     ExpandWalls(map);
+    Tessellate();
+}
+
+// 横向细分：带表切出的 10 格，按"出平面扭转 ≤ kChordError"再切成若干片。
+//
+// 这一份格子是网格与碰撞的**共同**来源。切成 N 片以后每片的扭转正好是原来的
+// 1/N（四个角对切片序号是仿射的），所以 N = ceil(扭转 / kChordError) 就是
+// "误差上界 ≤ kChordError"，不需要迭代、不需要试。
+//
+// 扭转取的是 a + d - b - c 在面法线上的投影，不是 dh 之差：水平弯道上的四个角
+// 是共面的（都在同一个水平面里），3D 扭转向量很大但在平面内——按 dh 或者按 3D
+// 长度判都会在弯里过切几十上百片。反过来，纵向有坡度的弯道上四个角确实不共面
+// （投影到法线上不为零），那才是该切的地方。
+void Track::Tessellate() {
+    cells_.clear();
+    slabRuns_.clear();
+    if (corridors_.empty()) return;
+    // 一片带最多切几片。实测最大扭转（上海 8° 倾角渐变、14.5 m 宽沥青带）约 26
+    // 片；这个上限只防坏数据，不参与预算。
+    constexpr int kMaxCellSlices = 128;
+
+    for (int ci = 0; ci < static_cast<int>(corridors_.size()); ++ci) {
+        const TrackCorridor& c = corridors_[static_cast<size_t>(ci)];
+        const size_t n = c.samples.size();
+        if (n < 2) continue;
+        const size_t segCount = c.closed ? n : n - 1;
+        for (size_t i = 0; i < segCount; ++i) {
+            const size_t j = (i + 1 < n) ? i + 1 : 0;
+            const TrackSample& s0 = c.samples[i];
+            const TrackSample& s1 = c.samples[j];
+            const CrossProfile prev = BandsAt(ci, s0.distance);
+            // 收尾段（末样品 → 首样品）的终点弧长是走廊总长，不是 0。
+            const float d1 = (j == 0) ? c.length : s1.distance;
+            const CrossProfile cur = BandsAt(ci, d1);
+            if (!prev.valid || !cur.valid) continue;
+            const float latLo = prev.lateral[0];
+            const float latSpan =
+                std::max(prev.lateral[kBandBoundaryCount - 1] - latLo, 1e-3f);
+
+            for (int k = 0; k < kBandQuadCount; ++k) {
+                const int mi = prev.material[ProfileQuadBand(k)];
+                if (mi < 0 || static_cast<size_t>(mi) >= materials_.size()) continue;
+                const Vec3 a = OnSample(s0, prev.lateral[k], prev.dh[k]);
+                const Vec3 b = OnSample(s0, prev.lateral[k + 1], prev.dh[k + 1]);
+                const Vec3 cc = OnSample(s1, cur.lateral[k], cur.dh[k]);
+                const Vec3 dd = OnSample(s1, cur.lateral[k + 1], cur.dh[k + 1]);
+                const Vec3 lateralVec = b - a;
+                if (LengthSq(lateralVec) < 1e-8f) continue;
+                Vec3 normal = Normalize(Cross(lateralVec, cc - a));
+                if (normal.y < 0.f) normal = -normal;
+                if (LengthSq(normal) < 1e-8f) normal = kUp;
+
+                const float twist = std::fabs(Dot(a + dd - b - cc, normal));
+                const float uA = (prev.lateral[k] - latLo) / latSpan;
+                const float uB = (prev.lateral[k + 1] - latLo) / latSpan;
+                const Vec3 farVec = dd - cc;
+                // 一片的几何：四个角、它自己的平面法线、第四角到该平面的距离。
+                // 法线与扭转都按**这一片自己**的角算：用整条带的法线会把横向倾斜
+                // 算进扭转里——切片离带中线越远，"到带的平面"的距离就越大，量出来
+                // 的是倾斜而不是四角的不共面（门禁会为此白报一堆 3 cm 的假偏离）。
+                struct SliceGeom {
+                    Vec3 corner[4];
+                    Vec3 normal;
+                    float twist = 0.f;
+                };
+                auto sliceGeometry = [&](int s, int total, SliceGeom& out) {
+                    const float w0 = static_cast<float>(s) / static_cast<float>(total);
+                    const float w1 = static_cast<float>(s + 1) / static_cast<float>(total);
+                    out.corner[0] = a + lateralVec * w0;
+                    out.corner[1] = a + lateralVec * w1;
+                    out.corner[2] = cc + farVec * w0;
+                    out.corner[3] = cc + farVec * w1;
+                    Vec3 nrm = Normalize(Cross(out.corner[1] - out.corner[0],
+                                               out.corner[2] - out.corner[0]));
+                    if (nrm.y < 0.f) nrm = -nrm;
+                    if (LengthSq(nrm) < 1e-8f) nrm = normal;
+                    out.normal = nrm;
+                    out.twist = std::fabs(Dot(out.corner[0] + out.corner[3] - out.corner[1] -
+                                                  out.corner[2],
+                                              nrm));
+                };
+                // 片数取**阶梯**上的一档，不是连续值：ceil(扭转/chordError) 会随
+                // 扭转连续变化，在上海那种 18↔19 来回跳，而片数一变这条带的全部
+                // 车道都得收尾——沿 u 的合并就白做了（实测一半的块死于"断开"）。
+                // 阶梯只要求不小于需要的片数，代价是有些位置多切一刀。
+                static constexpr int kSliceLadder[] = {1,  2,  3,  4,  6,  8,  12, 16,
+                                                       24, 32, 48, 64, 96, 128};
+                auto ladderAtLeast = [](int want) {
+                    for (const int step : kSliceLadder) {
+                        if (step >= want) return step;
+                    }
+                    return kSliceLadder[13];
+                };
+                int slices = ladderAtLeast(std::clamp(
+                    static_cast<int>(std::ceil(twist / kChordError)), 1, kMaxCellSlices));
+                for (int guard = 0; guard < 8 && slices < kMaxCellSlices; ++guard) {
+                    float worst = 0.f;
+                    for (int s = 0; s < slices; ++s) {
+                        SliceGeom g;
+                        sliceGeometry(s, slices, g);
+                        worst = std::max(worst, g.twist);
+                    }
+                    if (worst <= kChordError + 1e-6f) break;
+                    const int want = ladderAtLeast(static_cast<int>(std::ceil(
+                        static_cast<float>(slices) * worst / kChordError)));
+                    slices = std::clamp(std::max(want, slices + 1), slices + 1, kMaxCellSlices);
+                }
+                for (int s = 0; s < slices; ++s) {
+                    SliceGeom g;
+                    sliceGeometry(s, slices, g);
+                    TrackCell cell;
+                    cell.corridor = ci;
+                    cell.band = k;
+                    cell.slice = s;
+                    cell.sliceCount = slices;
+                    cell.segment = i;
+                    cell.d0 = s0.distance;
+                    cell.d1 = d1;
+                    for (int q = 0; q < 4; ++q) cell.corner[q] = g.corner[q];
+                    cell.normal = g.normal;
+                    cell.twist = g.twist;
+                    cell.u0 = Lerp(uA, uB, static_cast<float>(s) / static_cast<float>(slices));
+                    cell.u1 = Lerp(uA, uB,
+                                   static_cast<float>(s + 1) / static_cast<float>(slices));
+                    cell.material = mi;
+                    cells_.push_back(cell);
+                }
+            }
+        }
+    }
 }
 
 void Track::ExpandWalls(const MapData& map) {

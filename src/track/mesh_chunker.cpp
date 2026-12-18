@@ -50,6 +50,14 @@ bool MeshChunker::WouldOverflow(size_t extra) const {
     return current_.positions.size() + extra > maxVertices_;
 }
 
+void MeshChunker::Reserve(size_t vertices) {
+    if (vertices == 0 || !WouldOverflow(vertices)) return;
+    if (!current_.positions.empty()) {
+        chunks_.push_back(std::move(current_));
+        current_ = MeshData{};
+    }
+}
+
 std::vector<MeshData> MeshChunker::Flush() {
     if (!current_.positions.empty()) {
         chunks_.push_back(std::move(current_));

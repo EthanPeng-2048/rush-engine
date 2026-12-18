@@ -19,6 +19,9 @@ import rush.engine.render;
 //   - 相邻样品之间只差参数的一小步 → 发车线、倾角过渡处没有台阶；
 //   - 网格与碰撞同时读 CrossProfile → "看着是坡、开着是平的"不存在。
 //
+// V4-P1 再进一步：横向细分**做一次**（Tessellate → TrackCell），网格与碰撞
+// 消费同一份格子；细分规则只存在一处，两边不可能各自漂移。
+//
 // 一个 corridor（走廊）= 一条可按弧长查询的中心线 + 一条剖面参数场。
 // corridors[0] 是主赛道，L3 的比赛逻辑只用它的查询面。
 
@@ -73,6 +76,9 @@ public:
 
     // 当前块再加 extra 个顶点会不会溢出（调用方在写一整个图元前问一次）。
     bool WouldOverflow(size_t extra) const;
+    // 写图元之前先占位。顶点是 4 个一批推的：如果第 2 个顶点才触发分块，前 2 个
+    // 留在旧块、返回的索引又是从 0 开始，那个三角形就跨了块，成了一片垃圾。
+    void Reserve(size_t vertices);
     size_t VertexCount() const { return current_.positions.size(); }
 
     // 取走所有非空块（调用后分块器回到空状态）。
@@ -107,6 +113,69 @@ std::vector<float> KnotFractions(const Corridor& corridor);
 // 地形网格步长（米）。构建器与"地形会不会压到路面上"的门禁读同一个数——
 // 顶点都压在剖面之下不代表三角形也一样，格子越粗直边越容易切进路面。
 constexpr float kTerrainMeshStep = 10.f;
+
+// ---- 细分与静态体预算（V4-P1，docs/track-v4.md §4.2）------------------------
+//
+// 唯一的误差常量：一格（或一条合并出来的长条盒）四个角的**扭转**上限，米。
+// 扭转 = (a + d - b - c) 在面法线上的投影——四条边合不上平面的那个量。发出去
+// 的平面（网格三角形 / 碰撞块顶面）到四个角的距离是扭转的一半，所以形面误差
+// ≤ kChordError/2 = 2.5 mm，与 P0 打平时实测的 2.5 mm 同量级。这个数不能拿块数
+// 去换：放宽到 1 cm 时真车行为就变了（上海那张图的转向门禁从 −6.4° 翻到 +11.9°）。
+// 要不要横向切开、两块能不能并成一块、采样间距够不够、门禁判多少，都只读这
+// 一个数。v3 的病根是"网格一套细分规则、碰撞另一套，两边必须一致"靠人记；
+// v4 把细分做成一次求值（Tessellate），两个构建器消费的是同一份 TrackCell。
+constexpr float kChordError = 0.005f;   // 米
+
+// 碰撞块沿 u 的长度上限。实际长度由曲率与 kChordError 决定（弯道上盒子摆直
+// 以后中间会外鼓 L²/8R），这个上限只管"直道别把盒子拉太长"。
+constexpr float kSlabMaxLen = 12.f;     // 米
+
+// 合并块的**横向超覆盖**预算（米）。弯道里的路面是弯的，盒子是直的：摆直以后
+// 盒子在弯心一侧必然多盖一点（多盖多少由合并时量到的外鼓量决定，盒子的横向
+// 尺寸就按它撑出去，所以永远不会在路沿外侧留缝——缝里没碰撞体，轮子会掉到
+// 2.5 m 下的安全平面）。这个常量管的是"多出来的这块不可见碰撞面允许多大"。
+constexpr float kSlabBulge = 0.10f;        // 米
+
+// 一个细分格：带 band 的第 slice 片，沿样品段 segment（样品 i → i+1）。
+// 网格的四边形、碰撞的斜盒都从这里取四角，所以"看着是坡、开着是平的"在
+// 结构上不可能——它们是同一组点。
+struct TrackCell {
+    int corridor = 0;
+    int band = 0;              // 0..kBandQuadCount-1
+    int slice = 0;             // 带内横向切片序号
+    int sliceCount = 1;        // 该带在这一段上切成几片
+    size_t segment = 0;        // 段号 = 样品 i → i+1（闭环末段回到样品 0）
+    float d0 = 0.f, d1 = 0.f;  // 段的弧长区间（顶点色的交替周期用）
+    float twist = 0.f;         // |(a + d - b - c)·n|，已切到 ≤ kChordError
+    float u0 = 0.f, u1 = 0.f;  // 横向 UV（按整条剖面外沿归一）
+    Vec3 corner[4];            // a,b = 段首左/右；c,d = 段末左/右
+    Vec3 normal;               // 面法线（已翻到 +y）
+    int material = -1;
+};
+
+// 一块静态体收尾的原因。门禁据此证明"合并是贪心的"：每一块的下一格都真的
+// 会被某条上限挡住，而不是提前收工把块数刷上去。
+enum class SlabLimit : uint8_t {
+    None = 0,    // 车道走完了（走廊终点）
+    Span = 1,    // 撞到 kSlabMaxLen
+    Twist = 2,   // 出平面高度超 kChordError：累积扭转，或纵向起伏（跨过参数渐变段）
+    Bulge = 3,   // 横向超覆盖超 kSlabBulge：弯道外鼓（L²/8R），或带宽沿 u 漂移
+    Split = 4,   // 横向切片数跨了阶梯一档 / 车道断开
+};
+
+// 一条合并出来的长条盒：同一条车道（走廊 × 带 × 切片）上首尾相接、平面偏离
+// 在 kChordError 以内的若干格并成一块。门禁按 (corridor, band, slice) 分组
+// 数块数，所以"多少块"是可数的，不是估的。
+struct SlabRun {
+    int corridor = 0;
+    int band = 0;             // 墙的块用墙要素下标（map.walls 的序号）
+    int slice = 0;            // 墙的块用侧别（0 左 / 1 右）
+    bool wall = false;
+    int cells = 0;            // 并了几格（墙是几段）
+    float covered = 0.f;      // 覆盖的弧长
+    float span = 0.f;         // 盒子的长度（≤ kSlabMaxLen）
+    SlabLimit stop = SlabLimit::None;
+};
 
 class Track {
 public:
@@ -163,6 +232,13 @@ public:
     // 墙/护栏：要素表按走廊弧长展开成逐样品的条带，越界或空区间返回空。
     const std::vector<WallStrip>& Walls() const { return wallStrips_; }
 
+    // 细分格：网格与碰撞的**唯一**几何来源（v4 §4.2 的"一次求值、两边消费"）。
+    // 每格已经被切到 |出平面扭转| ≤ kChordError，所以两个构建器都不再自己做
+    // 细分——"两套细分规则必须一致"这条最易破的约定也就不存在了。
+    const std::vector<TrackCell>& Cells() const { return cells_; }
+    // 合并出来的静态体清单（门禁数预算；墙的块 band = -1）。
+    const std::vector<SlabRun>& Slabs() const { return slabRuns_; }
+
     // 地形在 (x,z) 的构建高度：走廊剖面**底下**一层薄壳，随横向距离向外平滑过渡
     // 到作者地形。渲染构建器与门禁读同一份——"地形压在路面上"这类问题只能在这里
     // 断言，看网格是看不出来的。
@@ -177,6 +253,7 @@ private:
     };
 
     void Resample(const MapData& map, float spacing);
+    void Tessellate();
     void BuildCollision(const MapData& map, IPhysicsWorld& world);
     void BuildGeometry(const MapData& map, IRenderer& renderer);
     void ExpandWalls(const MapData& map);
@@ -205,6 +282,8 @@ private:
     std::vector<BandDef> bands_;
     std::vector<Material> materials_;
     std::vector<WallStrip> wallStrips_;
+    std::vector<TrackCell> cells_;
+    std::vector<SlabRun> slabRuns_;
     std::vector<BodyHandle> bodyHandles_;
     std::vector<Draw> draws_;
     std::vector<TextureHandle> textures_;

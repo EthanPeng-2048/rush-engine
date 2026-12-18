@@ -20,9 +20,6 @@ namespace apex {
 namespace {
 
 const Vec3 kUp{0.f, 1.f, 0.f};
-// 与 Track::BuildCollision 的细分规则保持一致（数值相同、含义相同）。
-constexpr float kStripPlanarTwist = 0.005f;
-constexpr int kMaxStripSplits = 96;
 
 
 Color MaterialColor(const Material& m, float arcLength) {
@@ -42,6 +39,7 @@ Color MaterialColor(const Material& m, float arcLength) {
 // 导出 OBJ 有面、物理能开、headless 门禁全绿，只有真机上什么都看不见。
 void PushQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
               const Vec3& normal, const Color& color, float u0, float u1, float v0, float v1) {
+    chunker.Reserve(4);
     const uint32_t ia = chunker.Push(a, normal, u0, v0, color);
     const uint32_t ib = chunker.Push(b, normal, u1, v0, color);
     const uint32_t ic = chunker.Push(c, normal, u0, v1, color);
@@ -56,6 +54,7 @@ void PushWallFace(MeshChunker& chunker, const Vec3& p0, const Vec3& p1, float he
     const Vec3 up = kUp * height;
     Vec3 outward = Normalize(Cross(p1 - p0, kUp));
     if (LengthSq(outward) < 1e-8f) return;
+    chunker.Reserve(8);   // 双面 = 两个四边形
     for (int side = 0; side < 2; ++side) {
         const Vec3 n = side == 0 ? outward : -outward;
         const uint32_t a = chunker.Push(p0, n, 0.f, 0.f, color);
@@ -129,60 +128,18 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     auto blendedHeight = [&](float x, float z) { return TerrainHeightAt(x, z); };
 
     // ---------------- 条带 + 墙 ----------------
+    // 条带直接消费 Tessellate 的格子（V4-P1）：细分只算一次，碰撞那边读的是
+    // 同一份 TrackCell，所以不存在"网格切 20 刀、碰撞切 21 刀"这种漂移。
+    // 顶点色仍是逐格烘的，格沿弧长按材质的交替周期再切（PushStripQuad）。
     MeshChunker strips(kMaxVerts);
     MeshChunker barriers(kMaxVerts);
-    for (int ci = 0; ci < static_cast<int>(corridors_.size()); ++ci) {
-        const TrackCorridor& c = corridors_[static_cast<size_t>(ci)];
-        const size_t n = c.samples.size();
-        if (n < 2) continue;
-        const float latLo = BandsAt(ci, c.samples.front().distance).lateral[0];
-        const float latHi = BandsAt(ci, c.samples.front().distance).lateral[kBandBoundaryCount - 1];
-        const float latSpan = std::max(latHi - latLo, 1e-3f);
-        CrossProfile prev = BandsAt(ci, c.samples[0].distance);
-        for (size_t i = 0; i < n; ++i) {
-            const size_t j = (i + 1 < n) ? i + 1 : (c.closed ? 0 : i);
-            if (j == i) break;
-            const CrossProfile cur = BandsAt(ci, c.samples[j].distance);
-            if (!prev.valid || !cur.valid) {
-                prev = cur;
-                continue;
-            }
-            const TrackSample& s0 = c.samples[i];
-            const TrackSample& s1 = c.samples[j];
-
-            for (int k = 0; k < kBandQuadCount; ++k) {
-                const int mi = prev.material[ProfileQuadBand(k)];
-                if (mi < 0 || static_cast<size_t>(mi) >= materials_.size()) continue;
-                const Material& mat = materials_[static_cast<size_t>(mi)];
-
-                const Vec3 a = OnSample(s0, prev.lateral[k], prev.dh[k]);
-                const Vec3 b = OnSample(s0, prev.lateral[k + 1], prev.dh[k + 1]);
-                const Vec3 cc = OnSample(s1, cur.lateral[k], cur.dh[k]);
-                const Vec3 d = OnSample(s1, cur.lateral[k + 1], cur.dh[k + 1]);
-                if (LengthSq(b - a) < 1e-8f) continue;
-
-                Vec3 normal = Normalize(Cross(b - a, cc - a));
-                if (normal.y < 0.f) normal = -normal;
-                if (LengthSq(normal) < 1e-8f) normal = kUp;
-                // 与碰撞同一个细分规则：扭转大的格按横向切开，视觉面与碰撞面一致。
-                const float twist =
-                    std::fabs(prev.dh[k] + cur.dh[k + 1] - prev.dh[k + 1] - cur.dh[k]);
-                const int splits =
-                    std::clamp(static_cast<int>(std::ceil(twist / kStripPlanarTwist)), 1,
-                               kMaxStripSplits);
-                const Vec3 lateralVec = b - a;
-                const Vec3 farVec = d - cc;
-                for (int sIdx = 0; sIdx < splits; ++sIdx) {
-                    const float w0 = static_cast<float>(sIdx) / static_cast<float>(splits);
-                    const float w1 = static_cast<float>(sIdx + 1) / static_cast<float>(splits);
-                    PushStripQuad(strips, a + lateralVec * w0, a + lateralVec * w1,
-                                  cc + farVec * w0, cc + farVec * w1, normal, mat, s0.distance,
-                                  s1.distance, (prev.lateral[k] - latLo) / latSpan,
-                                  (prev.lateral[k + 1] - latLo) / latSpan);
-                }
-            }
-            prev = cur;
+    for (const TrackCell& cell : cells_) {
+        if (cell.material < 0 || static_cast<size_t>(cell.material) >= materials_.size()) {
+            continue;
         }
+        const Material& mat = materials_[static_cast<size_t>(cell.material)];
+        PushStripQuad(strips, cell.corner[0], cell.corner[1], cell.corner[2], cell.corner[3],
+                      cell.normal, mat, cell.d0, cell.d1, cell.u0, cell.u1);
     }
 
     // 墙/护栏：要素表 → 逐**段**条带（段 k = 样品 k → k+1，闭环最后一段回到 0）。
