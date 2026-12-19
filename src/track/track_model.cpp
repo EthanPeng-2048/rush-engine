@@ -213,19 +213,31 @@ void Track::Resample(const MapData& map, float spacing) {
         // （平台从 1.3 m 长到 12.4 m），只盯 dh 会让横向变化被按"1 m 量级"采样，
         // 解析曲面与细分面实测差到 2.7 cm，而每个格子都以为自己没超预算。
         std::vector<float> profileStep(src.profile.size(), 1e9f);
-        for (size_t q = 0; q + 1 < src.profile.size(); ++q) {
-            const float du = std::max(src.profile[q + 1].u - src.profile[q].u, 0.f) * total;
-            if (du < 1e-3f) continue;
-            const CrossProfile pa = EvaluateProfile(src.profile[q].params, bands_);
-            const CrossProfile pb = EvaluateProfile(src.profile[q + 1].params, bands_);
-            if (!pa.valid || !pb.valid) continue;
+        auto budgetBetween = [&](const CrossProfile& pa, const CrossProfile& pb, float du) {
+            if (!pa.valid || !pb.valid || du < 1e-3f) return 1e9f;
             float dH = 0.f;
             for (int k = 0; k < kBandBoundaryCount; ++k) {
                 dH = std::max(dH, std::fabs(pb.dh[k] - pa.dh[k]));
                 dH = std::max(dH, std::fabs(pb.lateral[k] - pa.lateral[k]));
             }
-            if (dH < 1e-4f) continue;
-            profileStep[q] = du * std::sqrt(2.f * kChordError / (3.f * dH));
+            if (dH < 1e-4f) return 1e9f;
+            return du * std::sqrt(2.f * kChordError / (3.f * dH));
+        };
+        for (size_t q = 0; q + 1 < src.profile.size(); ++q) {
+            const float du = std::max(src.profile[q + 1].u - src.profile[q].u, 0.f) * total;
+            profileStep[q] = budgetBetween(EvaluateProfile(src.profile[q].params, bands_),
+                                          EvaluateProfile(src.profile[q + 1].params, bands_), du);
+        }
+        // 闭环的收尾段（最后一个关键帧 → 第一个关键帧）是**自己一段**：它的预算
+        // 要用这两帧的参数差单独算。这里原来返回 profileStep.back()——那是循环
+        // 没填的最后一个槽位（恒 1e9），于是收尾段只按路形采样：实测 T4 出口的
+        // 倾角 2°→0° 被 2.4 m 步长截断，沥青带解析曲面差 14 mm。收尾段与首帧
+        // 之前的那一小段（u < keys.front().u）是同一条缝，共用这个预算。
+        float closureStep = 1e9f;
+        if (src.closed && src.profile.size() >= 2) {
+            const float du = std::max(1.f - src.profile.back().u, 0.f) * total;
+            closureStep = budgetBetween(EvaluateProfile(src.profile.back().params, bands_),
+                                        EvaluateProfile(src.profile.front().params, bands_), du);
         }
         auto profileSpacing = [&](float d) {
             const float u = total > 0.f ? d / total : 0.f;
@@ -234,13 +246,10 @@ void Track::Resample(const MapData& map, float spacing) {
                     return profileStep[q];
                 }
             }
-            // 闭环的收尾段（最后关键帧 → 首关键帧）也要吃最后一个区间的预算。
-            // 这里返回 1e9 的话，那一段就按 spacing 采样：实测 T4 出口的
-            // bank 2°→0° 被抹成 25 m 折线，解析曲面与细分面差 2.7 cm。
-            if (src.closed && !src.profile.empty() && u > src.profile.back().u) {
-                return profileStep.back();
+            if (src.closed && (!src.profile.empty() && u > src.profile.back().u)) {
+                return closureStep;
             }
-            return 1e9f;
+            return closureStep;   // 首帧之前（u < keys.front().u）：同一条收尾缝
         };
 
         TrackCorridor c;
@@ -264,12 +273,30 @@ void Track::Resample(const MapData& map, float spacing) {
             const float radius = curv > 1e-6f ? 1.f / curv : 1e6f;
             float step = 2.f * std::sqrt(2.f * radius * kSagitta);
             step = std::clamp(step, kMinStep, spacing);
-            // 剖面场比路形变得快的地方（倾角/路拱/路缘的渐变段）按它自己的上限来，
-            // 但留 0.5 m 下限：坏数据（极端窄的间距）不该把样品数炸掉。
+            // 曲率也必须看这一步的**终点**：按起点算间距时，起点在缓弯、终点已经
+            // 进了紧弯（或坡顶），一个步长就把那段曲率吃掉了——弦高预算名义上
+            // 1 cm，实际接缝处折到 4.6°。真机反馈的"倾斜弯道有棱角"正是这一类：
+            // 路面是 unlit 顶点色，能看见的棱角只有几何折角，而折角就是接缝处的
+            // 法线夹角。取两端里更紧的那个（曲率分段给出，迭代两次就收敛）。
+            for (int guard = 0; guard < 2; ++guard) {
+                size_t ahead = idx;
+                while (ahead + 1 < cum.size() && cum[ahead] < target + step) ++ahead;
+                const float curvAhead = std::max(denseCurv[ahead], denseCurv[ahead - 1]);
+                if (!(curvAhead > curv)) break;
+                step = std::min(step, std::max(2.f * std::sqrt(2.f * kSagitta / curvAhead),
+                                               kMinStep));
+            }
             // 剖面场比路形变得快的地方（倾角/路拱/路缘/缓冲落差的渐变段）按它自己
             // 的上限来；预算给 kChordError 的一半，另一半留给细分的扭转误差，
             // 两者相加才是门禁核对的"真曲面 vs 碰撞面"。0.5 m 下限只是防坏数据。
             step = std::min(step, std::max(profileSpacing(target), 0.5f));
+            // 这一步还可能**跨过关键帧边界**落进更陡的区间，而预算是在起点查的：
+            // 作者源里成对的"平台关键帧"（2°→2°、4°→4°）让这一段 ΔP=0、预算无穷，
+            // 于是 3 m 的大步长直接跨进 2°→4° 的起点，那一段的曲率被一个步长截断。
+            // 实测：T1 的 2°→4° 起点解析曲面差 8.6 mm（预算 5 mm），细分片数被迫
+            // 翻倍也压不下去——因为错在采样，不在细分。所以取两端预算的最小值。
+            const float nextBudget = profileSpacing(target + step);
+            if (nextBudget < step) step = std::max(nextBudget, 0.5f);
             target += step;
         }
         if (outSamples.size() < 3) continue;

@@ -48,6 +48,20 @@ void PushQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
     chunker.PushTriangle(ib, ic, id);
 }
 
+// 同上，但四个角各带自己的颜色。环境/远景色这类**连续渐变色**必须走这条：
+// 一格一个色的铺法会把渐变切成网格补丁（地形 10 m 一块平色，真机上看就是折面）。
+void PushQuadColors(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
+                    const Vec3& d, const Vec3& normal, const Color& ca, const Color& cb,
+                    const Color& cc, const Color& cd, float u0, float u1, float v0, float v1) {
+    chunker.Reserve(4);
+    const uint32_t ia = chunker.Push(a, normal, u0, v0, ca);
+    const uint32_t ib = chunker.Push(b, normal, u1, v0, cb);
+    const uint32_t ic = chunker.Push(c, normal, u0, v1, cc);
+    const uint32_t id = chunker.Push(d, normal, u1, v1, cd);
+    chunker.PushTriangle(ia, ic, ib);
+    chunker.PushTriangle(ib, ic, id);
+}
+
 // 竖直面（护栏侧壁），双面绘制。
 void PushWallFace(MeshChunker& chunker, const Vec3& p0, const Vec3& p1, float height,
                   const Color& color) {
@@ -271,32 +285,42 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         const size_t cols = static_cast<size_t>((maxX - minX) / step) + 1;
         const size_t rows = static_cast<size_t>((maxZ - minZ) / step) + 1;
         std::vector<Vec3> verts(cols * rows);
+        // 颜色是**顶点**属性，必须按顶点求：按格子中心取一个色再铺满四个角，
+        // 相邻两格就是两块平色补丁，真机上看就是"地面上有 10 m 的折面"——
+        // 平台外延那圈材质色（砂石/草地）与远景色的过渡本来是一条连续的渐变色带，
+        // 按格取色会把它切成方格。高度仍然按网格求（TerrainHeightAt），两者同一个
+        // 表面函数，只是采样点不同。
+        std::vector<Color> colors(cols * rows);
         for (size_t r = 0; r < rows; ++r) {
             for (size_t col = 0; col < cols; ++col) {
                 const float x = std::min(minX + static_cast<float>(col) * step, maxX);
                 const float z = std::min(minZ + static_cast<float>(r) * step, maxZ);
-                verts[r * cols + col] = Vec3{x, blendedHeight(x, z), z};
-            }
-        }
-        for (size_t r = 0; r + 1 < rows; ++r) {
-            for (size_t col = 0; col + 1 < cols; ++col) {
-                const Vec3& v00 = verts[r * cols + col];
-                const Vec3& v01 = verts[r * cols + col + 1];
-                const Vec3& v10 = verts[(r + 1) * cols + col];
-                const Vec3& v11 = verts[(r + 1) * cols + col + 1];
-                const SurfacePoint sp = SurfacePointAt(
-                    Vec3{0.25f * (v00.x + v01.x + v10.x + v11.x), 0.f,
-                         0.25f * (v00.z + v01.z + v10.z + v11.z)},
-                    -1);
-                Color color = scenery;
+                const size_t i = r * cols + col;
+                verts[i] = Vec3{x, blendedHeight(x, z), z};
+                const SurfacePoint sp = SurfacePointAt(Vec3{x, 0.f, z}, -1);
+                Color c = scenery;
                 if (!sp.onProfile && sp.material >= 0 &&
                     static_cast<size_t>(sp.material) < materials_.size()) {
                     const Color apron = MaterialColor(materials_[static_cast<size_t>(sp.material)], 0.f);
                     const float t = sp.blendT;
-                    color = Color{Lerp(apron.r, scenery.r, t), Lerp(apron.g, scenery.g, t),
-                                  Lerp(apron.b, scenery.b, t), 1.f};
+                    c = Color{Lerp(apron.r, scenery.r, t), Lerp(apron.g, scenery.g, t),
+                              Lerp(apron.b, scenery.b, t), 1.f};
                 }
-                PushQuad(terrain, v00, v01, v10, v11, kUp, color, 0.f, 1.f, 0.f, 1.f);
+                colors[i] = c;
+            }
+        }
+        for (size_t r = 0; r + 1 < rows; ++r) {
+            for (size_t col = 0; col + 1 < cols; ++col) {
+                const size_t i00 = r * cols + col;
+                const size_t i01 = r * cols + col + 1;
+                const size_t i10 = (r + 1) * cols + col;
+                const size_t i11 = (r + 1) * cols + col + 1;
+                const Vec3& v00 = verts[i00];
+                const Vec3& v01 = verts[i01];
+                const Vec3& v10 = verts[i10];
+                const Vec3& v11 = verts[i11];
+                PushQuadColors(terrain, v00, v01, v10, v11, kUp, colors[i00], colors[i01],
+                               colors[i10], colors[i11], 0.f, 1.f, 0.f, 1.f);
             }
         }
         upload(terrain, kInvalidTexture);
