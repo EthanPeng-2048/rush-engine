@@ -33,6 +33,7 @@
 #include "../common/rpcSettings.h"
 #include "../common/rpcMemory.h"
 #include "../dynamics/rpcContactManager.h"
+#include "../collision/rpcTriMesh.h"
 #include "../broadphase/rpcRayIndex.h"
 
 //--------------------------------------------------------------------------------------------------
@@ -270,6 +271,17 @@ public:
 	// Ray index that owns a shape (static → grid, dynamic → moving index).
 	rpcRayIndex* RayIndexForBox( const rpcBox* box ) const;
 
+	// ---- Static triangle meshes (docs/track-surface-rework.md §3.2) ----------
+	// The mesh IS the collision surface; the per-material proxy boxes only route
+	// broadphase pairs and carry friction / restitution / userData. One body per
+	// mesh, one proxy box per material, and the mesh geometry is world space
+	// (that body must never move).
+	void AddTriMesh( const rpcTriMeshDesc& desc );
+	void ClearTriMeshes( );
+	i32 TriMeshCount( ) const { return (i32)m_meshes.size( ); }
+	i32 TriMeshTriangles( ) const;
+	i32 TriMeshNodes( ) const;
+
 	// Gets and sets the global gravity vector used during integration
 	const rpcVec3 GetGravity( ) const;
 	void SetGravity( const rpcVec3& gravity );
@@ -404,6 +416,15 @@ private:
 	rpcRayIndex* m_staticRayIndex;
 	rpcRayIndex* m_dynamicRayIndex;
 	std::vector<rpcBody*> m_dynamicBodies;   // sweep population (dense)
+
+	// Owned statically-sized entries: `rpcBox::mesh` points into them, so the
+	// storage must never move (a vector<TriMeshEntry> would invalidate it on the
+	// next AddTriMesh).
+	struct TriMeshEntry;
+	std::vector<TriMeshEntry*> m_meshes;
+	void RaycastMeshes( rpcQueryCallback* cb, rpcRaycastData& rayCast, const rpcBody* ignore ) const;
+	void RaycastMeshesBatch( rpcQueryCallback* cb, rpcRaycastData* rayCasts, i32 count,
+	                         const rpcBody* ignore ) const;
 
 	void InitRayIndexes( const rpcSceneConfig& config );
 	void ShutdownRayIndexes( );

@@ -164,39 +164,19 @@ constexpr float kTerrainMeshStep = 10.f;
 // 外沿低一截"的来源。门禁的允许落差也读它。
 constexpr float kTerrainApronDroop = 0.02f;
 
-// ---- 细分与静态体预算（V4-P1，docs/track-v4.md §4.2）------------------------
+// ---- 细分预算（V4-P1/P8，docs/track-surface-rework.md §3.1）------------------
 //
-// 唯一的误差常量：一格（或一条合并出来的长条盒）四个角的**扭转**上限，米。
-// 扭转 = (a + d - b - c) 在面法线上的投影——四条边合不上平面的那个量。发出去
-// 的平面（网格三角形 / 碰撞块顶面）到四个角的距离是扭转的一半，所以形面误差
-// ≤ kChordError/2 = 2.5 mm，与 P0 打平时实测的 2.5 mm 同量级。这个数不能拿块数
-// 去换：放宽到 1 cm 时真车行为就变了（上海那张图的转向门禁从 −6.4° 翻到 +11.9°）。
-// 要不要横向切开、两块能不能并成一块、采样间距够不够、门禁判多少，都只读这
-// 一个数。v3 的病根是"网格一套细分规则、碰撞另一套，两边必须一致"靠人记；
-// v4 把细分做成一次求值（Tessellate），两个构建器消费的是同一份 TrackCell。
+// 唯一的误差常量：一格四个角的**扭转**上限，米。扭转 = (a + d - b - c) 在面法线
+// 上的投影——四条边合不上平面的那个量。渲染三角形到四个角的距离是扭转的一半，
+// 所以弦高误差 ≤ kChordError/2 = 2.5 mm。
+//
+// 要不要横向切开、采样间距够不够、门禁判多少，都只读这一个数。注意它约束的是
+// **渲染网格对解析曲面的逼近**，不是"碰撞与渲染对不对得上"——后者现在是恒等的：
+// 碰撞用的就是这批格子（docs/track-surface-rework.md §3.2）。
 constexpr float kChordError = 0.005f;   // 米
 
-// 碰撞块沿 u 的长度上限。实际长度由曲率与 kChordError 决定（弯道上盒子摆直
-// 以后中间会外鼓 L²/8R），这个上限只管"直道别把盒子拉太长"。
-constexpr float kSlabMaxLen = 12.f;     // 米
-
-// 合并块的**横向超覆盖**预算（米）。弯道里的路面是弯的，盒子是直的：摆直以后
-// 盒子在弯心一侧必然多盖一点（多盖多少由合并时量到的外鼓量决定，盒子的横向
-// 尺寸就按它撑出去，所以永远不会在路沿外侧留缝——缝里没碰撞体，轮子会掉到
-// 2.5 m 下的安全平面）。这个常量管的是"多出来的这块不可见碰撞面允许多大"。
-constexpr float kSlabBulge = 0.10f;        // 米
-
-// 合并块实际会压进**隔壁带**的深度上限（米）。它比 kSlabBulge 大一点：盒子
-// 的横向尺寸是"四角在自身横向轴上投影的并集"，而合并块两端的角在横向上本来
-// 就差一个外鼓量，所以实际侵入 = 缝补 5 mm + 外鼓 ≤100 mm + 端部投影差。
-// 实测测试赛道收尾处那条 0.22 m 宽的砾石带：侵入 0.11 m，中点读到的是隔壁
-// 草带的平面。**窄于 2×这个值的带没法宣誓自己的表面类**——门禁据此排除，
-// 而这是"允差必须按侧对称、不许留缝"的必然代价（去掉内侧允差实测留 5.4 m 深
-// 的缝，见 section: no holes on the band boundaries）。
-constexpr float kSlabSeamIntrusion = 0.15f;   // 米
-
 // 一个细分格：带 band 的第 slice 片，沿样品段 segment（样品 i → i+1）。
-// 网格的四边形、碰撞的斜盒都从这里取四角，所以"看着是坡、开着是平的"在
+// 网格的四边形与碰撞的三角形都从这里取四角，所以"看着是坡、开着是平的"在
 // 结构上不可能——它们是同一组点。
 struct TrackCell {
     int corridor = 0;
@@ -210,30 +190,6 @@ struct TrackCell {
     Vec3 corner[4];            // a,b = 段首左/右；c,d = 段末左/右
     Vec3 normal;               // 面法线（已翻到 +y）
     int material = -1;
-};
-
-// 一块静态体收尾的原因。门禁据此证明"合并是贪心的"：每一块的下一格都真的
-// 会被某条上限挡住，而不是提前收工把块数刷上去。
-enum class SlabLimit : uint8_t {
-    None = 0,    // 车道走完了（走廊终点）
-    Span = 1,    // 撞到 kSlabMaxLen
-    Twist = 2,   // 出平面高度超 kChordError：累积扭转，或纵向起伏（跨过参数渐变段）
-    Bulge = 3,   // 横向超覆盖超 kSlabBulge：弯道外鼓（L²/8R），或带宽沿 u 漂移
-    Split = 4,   // 横向切片数跨了阶梯一档 / 车道断开
-};
-
-// 一条合并出来的长条盒：同一条车道（走廊 × 带 × 切片）上首尾相接、平面偏离
-// 在 kChordError 以内的若干格并成一块。门禁按 (corridor, band, slice) 分组
-// 数块数，所以"多少块"是可数的，不是估的。
-struct SlabRun {
-    int corridor = 0;
-    int band = 0;             // 墙的块用墙要素下标（map.walls 的序号）
-    int slice = 0;            // 墙的块用侧别（0 左 / 1 右）
-    bool wall = false;
-    int cells = 0;            // 并了几格（墙是几段）
-    float covered = 0.f;      // 覆盖的弧长
-    float span = 0.f;         // 盒子的长度（≤ kSlabMaxLen）
-    SlabLimit stop = SlabLimit::None;
 };
 
 class Track {
@@ -306,8 +262,12 @@ public:
     // 每格已经被切到 |出平面扭转| ≤ kChordError，所以两个构建器都不再自己做
     // 细分——"两套细分规则必须一致"这条最易破的约定也就不存在了。
     const std::vector<TrackCell>& Cells() const { return cells_; }
-    // 合并出来的静态体清单（门禁数预算；墙的块 band = -1）。
-    const std::vector<SlabRun>& Slabs() const { return slabRuns_; }
+
+    // 行驶面三角网格的落地情况：后端有没有接受它、提交了多少个三角形。
+    // 门禁据此断言"碰撞面就是那一份三角化"，而不是回头去数静态体块数
+    // （旧口径是"合并省了多少块"，那个机制本身已删除，docs/never-again.md AP-02）。
+    bool SurfaceMeshAccepted() const { return surfaceMeshAccepted_; }
+    int SurfaceMeshTriangles() const { return surfaceMeshTriangles_; }
 
     // 渲染用的**顶点法线**：网格构建器与门禁读同一个函数（V4-P8）。
     // corner 顺序同 TrackCell::corner：0=a 左首、1=b 右首、2=c 左末、3=d 右末。
@@ -388,9 +348,10 @@ private:
     std::vector<WallStrip> wallStrips_;
     std::vector<MarkingStrip> markingStrips_;
     std::vector<TrackCell> cells_;
-    std::vector<SlabRun> slabRuns_;
     std::vector<BodyHandle> bodyHandles_;
     BodyHandle safetyPlane_ = kInvalidBody;
+    bool surfaceMeshAccepted_ = false;
+    int surfaceMeshTriangles_ = 0;
     std::vector<Draw> draws_;
     std::vector<TextureHandle> textures_;
     std::vector<TerrainRef> terrainRefs_;

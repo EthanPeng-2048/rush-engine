@@ -32,6 +32,8 @@
 #include "../math/rpcTransform.h"
 #include "../debug/rpcRender.h"
 
+class rpcTriMesh;
+
 //--------------------------------------------------------------------------------------------------
 // rpcMassData
 //--------------------------------------------------------------------------------------------------
@@ -61,6 +63,13 @@ struct rpcBox
 	i32 uid;
 	// Leaf id inside the dynamic ray tree (rpcDynamicTreeRayIndex), -1 = not in it.
 	i32 rayIndexId;
+	// >= 0 when this box is only a PAIR-ROUTING HANDLE for a static triangle mesh
+	// (rpcTriMesh) of that material: it is invisible to the box raycast, to the
+	// box-box narrowphase and to point queries. `e` holds the mesh bounds' half
+	// size so the broadphase still pairs it with anything inside the map. The
+	// geometry always comes from `mesh`; this box has none of its own.
+	i32 meshMaterial;
+	const rpcTriMesh* mesh;
 	mutable void* userData;
 	mutable bool sensor;
 

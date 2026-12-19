@@ -222,11 +222,14 @@ public:
         // exactly one box). Never scan the body table on the contact path.
         const auto itA = boxToBody.find(contact->A);
         const auto itB = boxToBody.find(contact->B);
-        if (itA == boxToBody.end() || itB == boxToBody.end()) return;
+        // A static mesh's proxy box was created inside the scene, so it has no
+        // gameplay handle. The contact is still real (the ground is the other
+        // side) — report it with kInvalidBody rather than dropping it.
+        if (itA == boxToBody.end() && itB == boxToBody.end()) return;
 
         ContactEvent event;
-        event.bodyA = itA->second;
-        event.bodyB = itB->second;
+        event.bodyA = itA != boxToBody.end() ? itA->second : kInvalidBody;
+        event.bodyB = itB != boxToBody.end() ? itB->second : kInvalidBody;
 
         // rpcContact::position is already a world-space contact point.
         event.worldPoint = FromRpc(contact->manifold.contacts[0].position);
@@ -244,7 +247,10 @@ public:
         // Shape tags: contact->A/B are the actual boxes, so the per-part tag
         // rides on the box userdata (value + 1: CarPart 0 != "no tag").
         const auto tagOf = [](const rpcBox* box) {
-            return box && box->GetUserdata()
+            // A mesh proxy's userData is a surface tag, not a part label: reading
+            // it as one would report "front wing" for the road.
+            if (!box || box->meshMaterial >= 0) return -1;
+            return box->GetUserdata()
                        ? static_cast<int>(reinterpret_cast<uintptr_t>(box->GetUserdata())) - 1
                        : -1;
         };
@@ -757,6 +763,51 @@ rush::Result<void> RushPhysicsCore::DestroyBody(BodyHandle handle) {
     impl_->bodies.Erase(handle);
     impl_->bodyBoxes.erase(handle);
     return {};
+}
+
+bool RushPhysicsCore::AddSurfaceMesh(const SurfaceMeshDesc& desc) {
+    if (desc.triangles.empty() || desc.materials.empty()) return false;
+
+    // rpc wants a triangle soup in world space plus one material index per
+    // triangle. The arrays are copied by rpcTriMesh::Build, so temporaries are
+    // fine: nothing here outlives the call.
+    std::vector<rpcVec3> vertices;
+    std::vector<int> materials;
+    vertices.reserve(desc.triangles.size() * 3);
+    materials.reserve(desc.triangles.size());
+    const int materialCount = static_cast<int>(desc.materials.size());
+    for (const SurfaceTriangle& t : desc.triangles) {
+        vertices.push_back(ToRpc(t.a));
+        vertices.push_back(ToRpc(t.b));
+        vertices.push_back(ToRpc(t.c));
+        materials.push_back(std::clamp(t.material, 0, materialCount - 1));
+    }
+
+    // Per-material parameters ride on the proxy boxes, so a ray hit and a contact
+    // both report the material of the triangle that was actually touched — the
+    // tyre model reads RayHit::surface / friction, and the solver mixes the same
+    // mu. One shared value would make gravel indistinguishable from asphalt.
+    std::vector<float> friction(desc.materials.size());
+    std::vector<float> restitution(desc.materials.size());
+    std::vector<void*> userData(desc.materials.size());
+    for (size_t i = 0; i < desc.materials.size(); ++i) {
+        friction[i] = desc.materials[i].friction;
+        restitution[i] = desc.materials[i].restitution;
+        userData[i] = SurfaceTag(desc.materials[i].surface);
+    }
+
+    rpcTriMeshDesc mesh;
+    mesh.vertices = vertices.data();
+    mesh.triangleCount = static_cast<int>(desc.triangles.size());
+    mesh.triangleMaterial = materials.data();
+    mesh.materialCount = materialCount;
+    mesh.friction = friction.data();
+    mesh.restitution = restitution.data();
+    mesh.userData = userData.data();
+
+    const int before = impl_->scene.TriMeshTriangles();
+    impl_->scene.AddTriMesh(mesh);
+    return impl_->scene.TriMeshTriangles() > before;
 }
 
 rush::Result<Transform> RushPhysicsCore::GetTransform(BodyHandle handle) const {

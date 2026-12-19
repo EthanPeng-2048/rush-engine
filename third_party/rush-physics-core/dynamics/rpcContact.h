@@ -127,6 +127,12 @@ struct rpcContactConstraint
 {
 	void SolveCollision( void );
 
+	// Triangle-mesh variant of rpcBoxtoBox: `proxy` is the invisible box that
+	// stands in for one material of a static mesh, `box` the moving collider.
+	// `sign` is +1 when the proxy is this constraint's A side, -1 when it is B,
+	// which flips the emitted normal so it always points A -> B.
+	void SolveMeshCollision( rpcBox* proxy, rpcBox* box, r32 sign );
+
 	rpcBox *A, *B;
 	rpcBody *bodyA, *bodyB;
 

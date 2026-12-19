@@ -115,6 +115,8 @@ const rpcBox* rpcBody::AddBox( const rpcBoxDef& def )
 
 	box->uid = m_scene->NextBoxUid( );
 	box->rayIndexId = -1;
+	box->meshMaterial = -1;
+	box->mesh = NULL;
 	box->fatAABB = rpcFatten( aabb );
 
 	CalculateMassData( );

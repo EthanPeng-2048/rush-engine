@@ -45,6 +45,7 @@ Error contract (L1 vs L2):
 #include "scene/rpcScene.h"
 #include "dynamics/rpcBody.h"
 #include "collision/rpcBox.h"
+#include "collision/rpcTriMesh.h"
 #include "math/rpcVec3.h"
 #include "math/rpcMat3.h"
 #include "math/rpcQuaternion.h"

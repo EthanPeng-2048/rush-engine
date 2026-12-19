@@ -91,6 +91,32 @@ struct RayHit {
     bool inside = false;
 };
 
+// ---- 静态三角网格碰撞面（docs/track-surface-rework.md §3.2 (c)）------------
+//
+// 一张曲面只有一份几何：这个网格的顶点就是渲染用的那批顶点，后端**不许**再
+// 细分、合并、抽稀或膨胀（never-again AP-01/AP-02）。后端把它当静态几何收进来，
+// 射线与接触都从同一批三角形出发。
+//
+// 为什么不是"每格一个盒"或"合并成长条盒"：盒顶面是平面、四边形四角一般不共面，
+// 所以任何盒子表示在接缝上都有高度跳变——折角只是更小，问题还在。共享顶点的
+// 三角形能让接缝的高度跳变恒等于 0。
+struct SurfaceTriangle {
+    Vec3 a, b, c;      // 世界坐标；绕序与渲染网格一致（法线朝上）
+    int material = 0;  // SurfaceMeshDesc::materials 的下标
+};
+
+struct SurfaceMeshDesc {
+    // 每个材质一条：Coulomb mu、恢复系数、以及射线命中/接触事件上报的表面类。
+    struct Material {
+        float friction = 0.4f;
+        float restitution = 0.f;
+        SurfaceType surface = SurfaceType::None;
+    };
+
+    std::vector<SurfaceTriangle> triangles;
+    std::vector<Material> materials;
+};
+
 // Contact reported for damage mapping. `localPointA/B` are contact points in
 // each body's local space so the game layer can map them to car parts.
 // `impactSpeed` is the CLOSING speed along worldNormal (relative velocity at
@@ -156,6 +182,16 @@ public:
 
     [[nodiscard]] virtual rush::Result<BodyHandle> CreateBody(const BodyDesc& desc) = 0;
     [[nodiscard]] virtual rush::Result<void> DestroyBody(BodyHandle body) = 0;
+
+    // 加入一张静态三角网格碰撞面。成功时返回 true：此后射线与接触都由这张网格
+    // 提供，调用方不再需要（也不许）为同一张曲面建盒子。
+    // 返回 false = 该后端没有网格支持。qu3e / nudge 就是这一档（它们在这条路上
+    // 被移除，见 docs/track-surface-rework.md §4.2），所以默认实现返回 false，
+    // 而不是让每个适配器各写一遍"我做不到"。
+    virtual bool AddSurfaceMesh(const SurfaceMeshDesc& mesh) {
+        (void)mesh;
+        return false;
+    }
 
     [[nodiscard]] virtual rush::Result<Transform> GetTransform(BodyHandle body) const = 0;
     [[nodiscard]] virtual rush::Result<void> SetTransform(BodyHandle body,
@@ -399,6 +435,10 @@ public:
 
     rush::Result<BodyHandle> CreateBody(const BodyDesc& desc) override;
     rush::Result<void> DestroyBody(BodyHandle body) override;
+    // 静态三角网格碰撞面（SurfaceMeshDesc）。RPC 把三角形连同每材质一条的
+    // "代理盒"一起收进场景：代理只负责 broadphase 配对与材质参数，几何永远来自
+    // 三角形（docs/track-surface-rework.md §3.2 c）。
+    bool AddSurfaceMesh(const SurfaceMeshDesc& mesh) override;
 
     rush::Result<Transform> GetTransform(BodyHandle body) const override;
     rush::Result<void> SetTransform(BodyHandle body, const Transform& transform) override;

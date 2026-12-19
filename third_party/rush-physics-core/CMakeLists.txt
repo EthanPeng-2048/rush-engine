@@ -12,6 +12,7 @@ add_library(rush-physics-core STATIC
     broadphase/rpcStaticGrid.cpp
     collision/rpcBox.cpp
     collision/rpcCollide.cpp
+    collision/rpcTriMesh.cpp
     common/rpcGeometry.cpp
     common/rpcMemory.cpp
     common/rpcWorkerPool.cpp

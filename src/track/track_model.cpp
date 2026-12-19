@@ -425,7 +425,6 @@ void Track::Resample(const MapData& map, float spacing) {
 // （投影到法线上不为零），那才是该切的地方。
 void Track::Tessellate() {
     cells_.clear();
-    slabRuns_.clear();
     if (corridors_.empty()) return;
     // 一片带最多切几片。实测最大扭转（上海 8° 倾角渐变、14.5 m 宽沥青带）约 26
     // 片；这个上限只防坏数据，不参与预算。

@@ -46,6 +46,9 @@ rpcTransform rpcBox::WorldTransform( const rpcTransform& tx ) const
 //--------------------------------------------------------------------------------------------------
 bool rpcBox::TestPoint( const rpcTransform& tx, const rpcVec3& p ) const
 {
+	if ( meshMaterial >= 0 )
+		return false;
+
 	rpcTransform world = WorldTransform( tx );
 	rpcVec3 p0 = rpcMulT( world, p );
 
@@ -66,6 +69,12 @@ bool rpcBox::TestPoint( const rpcTransform& tx, const rpcVec3& p ) const
 //--------------------------------------------------------------------------------------------------
 bool rpcBox::Raycast( const rpcTransform& tx, rpcRaycastData* raycast ) const
 {
+	// A mesh proxy has no geometry of its own: its `e` is the whole map, so a
+	// box ray test against it would report a hit on the map's ceiling. The mesh
+	// answers those rays itself (rpcScene::RaycastMeshes).
+	if ( meshMaterial >= 0 )
+		return false;
+
 	rpcTransform world = WorldTransform( tx );
 	rpcVec3 d = rpcMulT( world.rotation, raycast->dir );
 	rpcVec3 p = rpcMulT( world, raycast->start );
@@ -143,6 +152,17 @@ void rpcBox::ComputeAABB( const rpcTransform& tx, rpcAABB* aabb ) const
 //--------------------------------------------------------------------------------------------------
 void rpcBox::ComputeMass( rpcMassData* md ) const
 {
+	// A proxy's extents are the map, not a solid: contributing them to a body's
+	// mass data would give it a planetary inertia. Proxies only ever sit on
+	// static bodies, but the guard keeps that from being load-bearing.
+	if ( meshMaterial >= 0 )
+	{
+		rpcIdentity( md->inertia );
+		md->center = local.position;
+		md->mass = r32( 0.0 );
+		return;
+	}
+
 	// Calculate inertia tensor
 	r32 ex2 = r32( 4.0 ) * e.x * e.x;
 	r32 ey2 = r32( 4.0 ) * e.y * e.y;

@@ -166,6 +166,12 @@ rpcRayIndex* rpcScene::RayIndexForBox( const rpcBox* box ) const
 {
 	if ( !box->body )
 		return NULL;
+
+	// Mesh proxies are pair-routing handles only. Their extents are the whole
+	// map, so registering them in the ray grid would insert a map-sized AABB
+	// into every cell — and the box ray test would report the map's ceiling.
+	if ( box->meshMaterial >= 0 )
+		return NULL;
 	return ( box->body->m_flags & rpcBody::eStatic ) ? m_staticRayIndex : m_dynamicRayIndex;
 }
 
@@ -792,6 +798,9 @@ void rpcScene::SetGravity( const rpcVec3& gravity )
 //--------------------------------------------------------------------------------------------------
 void rpcScene::Shutdown( )
 {
+	// Mesh proxies hold pointers into the mesh entries: drop those first, before
+	// the bodies (and their boxes) go away.
+	ClearTriMeshes( );
 	RemoveAllBodies( );
 
 	m_boxAllocator.Clear( );
@@ -879,6 +888,7 @@ void rpcScene::RayCast( rpcQueryCallback *cb, rpcRaycastData& rayCast, const rpc
 	{
 		m_staticRayIndex->Raycast( cb, rayCast );
 		m_dynamicRayIndex->Raycast( cb, rayCast );
+		RaycastMeshes( cb, rayCast, ignore );
 		return;
 	}
 
@@ -906,6 +916,7 @@ void rpcScene::RayCast( rpcQueryCallback *cb, rpcRaycastData& rayCast, const rpc
 	wrapper.broadPhase = &m_contactManager.m_broadphase;
 	wrapper.cb = cb;
 	m_contactManager.m_broadphase.m_tree.Query( &wrapper, rayCast );
+	RaycastMeshes( cb, rayCast, ignore );
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -919,6 +930,7 @@ void rpcScene::RayCastBatch( rpcQueryCallback *cb, rpcRaycastData* rayCasts, i32
 		// population walk across the whole batch.
 		m_staticRayIndex->RaycastBatch( cb, rayCasts, count );
 		m_dynamicRayIndex->RaycastBatch( cb, rayCasts, count );
+		RaycastMeshesBatch( cb, rayCasts, count, ignore );
 		return;
 	}
 
@@ -946,6 +958,167 @@ void rpcScene::RayCastBatch( rpcQueryCallback *cb, rpcRaycastData* rayCasts, i32
 	wrapper.broadPhase = &m_contactManager.m_broadphase;
 	wrapper.cb = cb;
 	m_contactManager.m_broadphase.m_tree.QueryBatch( &wrapper, rayCasts, count );
+	RaycastMeshesBatch( cb, rayCasts, count, ignore );
+}
+
+//--------------------------------------------------------------------------------------------------
+// Heap-owned (rpcBox::mesh points into it, so the storage must never move).
+struct rpcScene::TriMeshEntry
+{
+	rpcTriMesh mesh;
+	std::vector<rpcBox*> proxies;   // indexed by material
+};
+
+//--------------------------------------------------------------------------------------------------
+// Triangle meshes answer LAST, exactly like one more shape: the mesh writes the
+// ray's toi/normal only when it beat the current best, and the callback still
+// picks the closest across shapes. Reporting the material's proxy box means the
+// caller gets the right surface class / friction without knowing about meshes.
+void rpcScene::RaycastMeshes( rpcQueryCallback* cb, rpcRaycastData& rayCast,
+                             const rpcBody* ignore ) const
+{
+	for ( size_t m = 0; m < m_meshes.size( ); ++m )
+	{
+		const TriMeshEntry* entry = m_meshes[ m ];
+		i32 material = 0;
+
+		if ( !entry->mesh.Raycast( &rayCast, &material ) )
+			continue;
+
+		if ( material < 0 || (size_t)material >= entry->proxies.size( ) )
+			continue;
+
+		rpcBox* proxy = entry->proxies[ (size_t)material ];
+
+		if ( !proxy || proxy->body == ignore )
+			continue;
+
+		cb->ReportShape( proxy );
+	}
+}
+
+//--------------------------------------------------------------------------------------------------
+void rpcScene::RaycastMeshesBatch( rpcQueryCallback* cb, rpcRaycastData* rayCasts, i32 count,
+                                  const rpcBody* ignore ) const
+{
+	for ( size_t m = 0; m < m_meshes.size( ); ++m )
+	{
+		const TriMeshEntry* entry = m_meshes[ m ];
+
+		for ( i32 r = 0; r < count; ++r )
+		{
+			i32 material = 0;
+
+			if ( !entry->mesh.Raycast( &rayCasts[ r ], &material ) )
+				continue;
+
+			if ( material < 0 || (size_t)material >= entry->proxies.size( ) )
+				continue;
+
+			rpcBox* proxy = entry->proxies[ (size_t)material ];
+
+			if ( !proxy || proxy->body == ignore )
+				continue;
+
+			cb->ReportShape( proxy, r, &rayCasts[ r ] );
+		}
+	}
+}
+
+//--------------------------------------------------------------------------------------------------
+void rpcScene::AddTriMesh( const rpcTriMeshDesc& desc )
+{
+	TriMeshEntry* entry = new TriMeshEntry( );
+
+	if ( !entry->mesh.Build( desc ) )
+	{
+		delete entry;
+		return;
+	}
+
+	// One static body per mesh; one invisible proxy box per material. Static so
+	// nothing ever integrates it, and its transform stays identity because the
+	// triangles are already in world space.
+	rpcBodyDef bodyDef;
+	bodyDef.bodyType = eStaticBody;
+	bodyDef.position = rpcVec3( r32( 0.0 ), r32( 0.0 ), r32( 0.0 ) );
+	bodyDef.userData = NULL;
+	rpcBody* body = CreateBody( bodyDef );
+
+	if ( !body )
+	{
+		delete entry;
+		return;
+	}
+
+	const rpcAABB& bounds = entry->mesh.Bounds( );
+	const rpcVec3 center = ( bounds.min + bounds.max ) * r32( 0.5 );
+	rpcVec3 size = bounds.max - bounds.min;
+	size.x = rpcMax( size.x, r32( 1.0 ) );
+	size.y = rpcMax( size.y, r32( 1.0 ) );
+	size.z = rpcMax( size.z, r32( 1.0 ) );
+
+	const i32 materials = entry->mesh.MaterialCount( );
+	entry->proxies.resize( (size_t)materials, NULL );
+
+	for ( i32 m = 0; m < materials; ++m )
+	{
+		rpcBoxDef boxDef;
+		rpcTransform local;
+		local.position = center;
+		rpcIdentity( local.rotation );
+		boxDef.Set( local, size );
+
+		if ( desc.friction )
+			boxDef.SetFriction( desc.friction[ m ] );
+
+		if ( desc.restitution )
+			boxDef.SetRestitution( desc.restitution[ m ] );
+
+		// Mesh proxies never own mass: density 0 keeps a caller that inspects the
+		// body's mass data from seeing a map-sized solid.
+		boxDef.SetDensity( r32( 0.0 ) );
+
+		const rpcBox* added = body->AddBox( boxDef );
+
+		if ( !added )
+			continue;
+
+		rpcBox* box = const_cast<rpcBox*>( added );
+		box->meshMaterial = m;
+		box->mesh = &entry->mesh;
+		box->userData = desc.userData ? desc.userData[ m ] : NULL;
+		entry->proxies[ (size_t)m ] = box;
+	}
+
+	m_meshes.push_back( entry );
+}
+
+//--------------------------------------------------------------------------------------------------
+void rpcScene::ClearTriMeshes( )
+{
+	for ( size_t i = 0; i < m_meshes.size( ); ++i )
+		delete m_meshes[ i ];
+
+	m_meshes.clear( );
+}
+
+//--------------------------------------------------------------------------------------------------
+i32 rpcScene::TriMeshTriangles( ) const
+{
+	i32 total = 0;
+	for ( size_t i = 0; i < m_meshes.size( ); ++i )
+		total += m_meshes[ i ]->mesh.TriangleCount( );
+	return total;
+}
+
+//--------------------------------------------------------------------------------------------------
+i32 rpcScene::TriMeshNodes( ) const
+{
+	i32 total = 0;
+	for ( size_t i = 0; i < m_meshes.size( ); ++i )
+		total += m_meshes[ i ]->mesh.NodeCount( );
+	return total;
 }
 
 //--------------------------------------------------------------------------------------------------

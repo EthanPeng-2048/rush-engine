@@ -26,6 +26,7 @@
 
 #include "rpcContact.h"
 #include "rpcBody.h"
+#include "../collision/rpcTriMesh.h"
 
 //--------------------------------------------------------------------------------------------------
 // rpcContact
@@ -38,12 +39,47 @@ void rpcManifold::SetPair( rpcBox *a, rpcBox *b )
 	sensor = A->sensor || B->sensor;
 }
 
+// Fill the manifold from the triangle mesh the proxy stands for.
+//
+// Penetration follows the rpcBoxtoBox convention: it is a SEPARATION, negative
+// when overlapping (rpcIsland::Initialize and rpcContactSolver::SolvePosition
+// both read it that way). The reference normal is the surface normal of the
+// deepest contact, flipped when the proxy is the B side so it keeps pointing
+// from A to B.
+void rpcContactConstraint::SolveMeshCollision( rpcBox* proxy, rpcBox* box, r32 sign )
+{
+	rpcTriMesh::Hit hits[ 8 ];
+	rpcVec3 normal( r32( 0.0 ), r32( 1.0 ), r32( 0.0 ) );
+
+	const i32 count = proxy->mesh->BoxContacts( box, proxy->meshMaterial, sign, &normal, hits, 8 );
+
+	manifold.normal = normal;
+	manifold.contactCount = count;
+
+	for ( i32 i = 0; i < count; ++i )
+	{
+		rpcContact* c = manifold.contacts + i;
+		c->position = hits[ i ].point;
+		c->penetration = hits[ i ].separation;
+		c->fp.key = hits[ i ].feature;
+	}
+}
+
 // Generate contact information
 void rpcContactConstraint::SolveCollision( void )
 {
 	manifold.contactCount = 0;
 
-	rpcBoxtoBox( &manifold, A, B );
+	// A static mesh's proxies are real boxes in the broadphase but carry no
+	// geometry: the contact has to come from the triangles (rpcTriMesh).
+	if ( A->mesh && !B->mesh )
+		SolveMeshCollision( A, B, r32( 1.0 ) );
+
+	else if ( B->mesh && !A->mesh )
+		SolveMeshCollision( B, A, r32( -1.0 ) );
+
+	else
+		rpcBoxtoBox( &manifold, A, B );
 
 	// Capture the narrowphase result in each body's frame. Everything downstream
 	// (island setup) re-projects from here, so the solver stays correct on the
