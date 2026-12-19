@@ -226,8 +226,12 @@ bool ValidateMap(const MapData& map, std::string& why) {
             why = tag + ": u 区间越界或倒置";
             return false;
         }
-        if (w.offset < 0.f || w.offset > 60.f) {
-            why = tag + ": offset 越界（0..60 m，墙在平台外沿之外）";
+        if (w.offset < -60.f || w.offset > 60.f) {
+            why = tag + ": offset 越界（-60..60 m，墙相对平台外沿的横向偏移）";
+            return false;
+        }
+        if (w.offsetEnd < -60.f || w.offsetEnd > 60.f) {
+            why = tag + ": offsetEnd 越界（-60..60 m）";
             return false;
         }
         if (!(w.height > 0.f) || w.height > 6.f) {

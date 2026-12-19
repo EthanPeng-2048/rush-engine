@@ -263,6 +263,16 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
             --run.centerCount;
             return SlabLimit::Bulge;
         }
+        // **高度漂移**：盒子只有一个平面，块内断面高度在变（倾角/缓冲带落差在
+        // 渐变段里走一条 smoothstep）时，首尾高差多少、中间就偏多少。实测 T3
+        // 入口一块 12 m 的盒子把 0°→2° 的倾角渐变压平，解析曲面与碰撞面差
+        // 2.2 cm。这一项用 kChordError 做预算，和"出平面高度"同一个量纲。
+        const float driftHA = std::fabs(Dot(c - run.a, f.n));
+        const float driftHB = std::fabs(Dot(d - run.b, f.n));
+        if (std::max(driftHA, driftHB) > kChordError) {
+            --run.centerCount;
+            return SlabLimit::Twist;
+        }
         run.twist = twist;
         run.c = c;
         run.d = d;
@@ -364,8 +374,8 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
             const CrossProfile pa = BandsAt(ci, c.samples[k].distance);
             const CrossProfile pb = BandsAt(ci, c.samples[j].distance);
             if (!pa.valid || !pb.valid) continue;
-            const float innerA = pa.lateral[edgeIndex] + sign * strip.offset;
-            const float innerB = pb.lateral[edgeIndex] + sign * strip.offset;
+            const float innerA = pa.lateral[edgeIndex] + sign * strip.OffsetAt(c, c.samples[k].distance);
+            const float innerB = pb.lateral[edgeIndex] + sign * strip.OffsetAt(c, c.samples[j].distance);
             const Vec3 a = OnSample(c.samples[k], innerA, pa.dh[edgeIndex]);
             const Vec3 b = OnSample(c.samples[k], innerA + sign * strip.thickness,
                                     pa.dh[edgeIndex]);

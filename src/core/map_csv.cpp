@@ -360,6 +360,9 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
                 Fail("walls.csv: 未知材质 id '" + f[7] + "'");
                 return MapData{};
             }
+            // 第 9 列可选：u1 处的偏移。护栏沿 u 从 offset 线性过渡到它——主直道
+            // 的墙贴着赛道边、缓冲带却在墙外，靠这一列解耦。缺省 = offset（常数）。
+            w.offsetEnd = f.size() > 8 ? std::stof(f[8]) : w.offset;
             map.walls.push_back(w);
         }
     }

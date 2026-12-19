@@ -304,12 +304,17 @@ enum class WallSide : uint8_t {
 
 // 墙/护栏是一个**要素**：有起止的区间 + 侧别 + 位置。它不在剖面里，所以
 // 不可能被"横向插值"拖到路面上（v4 修掉的真机症状之一）。
-// offset = 该侧平台外沿之外的额外偏移（米）；墙从内壁向外长 thickness。
+// offset = 该侧平台外沿之外的额外偏移（米，可为负 = 往赛道侧收）；墙从内壁向外
+// 长 thickness。`offsetEnd` 是 u1 处的偏移，两者之间按弧长**线性**过渡——真实
+// 赛道的护栏就是这样：主直道贴着赛道边（平台外沿却在 12 m 外的缓冲带边缘），
+// 入弯时再平滑地让到缓冲带外沿。没有这个字段时墙只能整段一个偏移，缓冲带一变宽
+// 就把护栏拽着一起走（真机症状：pit 入口前"护栏朝内收口"）。
 struct WallSegment {
     int corridor = 0;
     float u0 = 0.f, u1 = 0.f;   // 归一化弧长区间
     WallSide side = WallSide::Both;
     float offset = 0.f;
+    float offsetEnd = 0.f;
     float height = 1.1f;
     float thickness = 0.6f;
     int material = 0;

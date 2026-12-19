@@ -204,13 +204,14 @@ void Track::Resample(const MapData& map, float spacing) {
         }
 
         // ---- 2b. 剖面场自己的弦高预算 ----
-        // 中线曲率只管得到"路往哪拐"，管不到"路的各条带沿 u 怎么变高"。剖面参数
-        // 在相邻关键帧之间是 smoothstep（二阶导最大 6ΔP/U²），间距 h 的线性插值
-        // 误差 ≈ h²·f''/8：测试赛道有一段路拱渐变实测被 4 m 间距抹平了 **3 cm**
-        // （网格、碰撞、门禁全都跟着那 3 cm 走，门禁里看不出来）。
+        // 中线曲率只管得到"路往哪拐"，管不到"路的各条带沿 u 怎么变高、怎么变宽"。
+        // 剖面参数在相邻关键帧之间是 smoothstep（二阶导最大 6ΔP/U²），间距 h 的
+        // 线性插值误差 ≈ h²·f''/8：测试赛道有一段路拱渐变实测被 4 m 间距抹平了
+        // **3 cm**（网格、碰撞、门禁全都跟着那 3 cm 走，门禁里看不出来）。
         //   h²·f''/8 ≤ kChordError  ⇒  h ≤ U·sqrt(4·kChordError/(3·ΔP))
-        // ΔP 取整条剖面上高差变化最大的那个边界，所以带上倾角/路缘/缓冲落差的
-        // 变化都算在里面。
+        // ΔP 取整条剖面上**高差或横向边界**变化最大的那一个：v4 的维修区是个楔形
+        // （平台从 1.3 m 长到 12.4 m），只盯 dh 会让横向变化被按"1 m 量级"采样，
+        // 解析曲面与细分面实测差到 2.7 cm，而每个格子都以为自己没超预算。
         std::vector<float> profileStep(src.profile.size(), 1e9f);
         for (size_t q = 0; q + 1 < src.profile.size(); ++q) {
             const float du = std::max(src.profile[q + 1].u - src.profile[q].u, 0.f) * total;
@@ -221,6 +222,7 @@ void Track::Resample(const MapData& map, float spacing) {
             float dH = 0.f;
             for (int k = 0; k < kBandBoundaryCount; ++k) {
                 dH = std::max(dH, std::fabs(pb.dh[k] - pa.dh[k]));
+                dH = std::max(dH, std::fabs(pb.lateral[k] - pa.lateral[k]));
             }
             if (dH < 1e-4f) continue;
             profileStep[q] = du * std::sqrt(2.f * kChordError / (3.f * dH));
@@ -231,6 +233,12 @@ void Track::Resample(const MapData& map, float spacing) {
                 if (u >= src.profile[q].u && u <= src.profile[q + 1].u) {
                     return profileStep[q];
                 }
+            }
+            // 闭环的收尾段（最后关键帧 → 首关键帧）也要吃最后一个区间的预算。
+            // 这里返回 1e9 的话，那一段就按 spacing 采样：实测 T4 出口的
+            // bank 2°→0° 被抹成 25 m 折线，解析曲面与细分面差 2.7 cm。
+            if (src.closed && !src.profile.empty() && u > src.profile.back().u) {
+                return profileStep.back();
             }
             return 1e9f;
         };
@@ -525,6 +533,9 @@ void Track::ExpandWalls(const MapData& map) {
             strip.height = w.height;
             strip.thickness = w.thickness;
             strip.offset = w.offset;
+            strip.offsetEnd = w.offsetEnd;
+            strip.u0 = w.u0;
+            strip.u1 = w.u1;
             strip.firstSegment = firstSeg;
             strip.lastSegment = lastSeg;
             strip.wall = static_cast<int>(&w - map.walls.data());
@@ -715,7 +726,11 @@ float Track::ApronDh(const TerrainRef& r, bool leftSide, float lateralAbs) const
     const float edgeAbs = std::fabs(r.edgeLat[side]);
     // 坡度向上时钳平：地面不会从路肩外侧长起来（那等于地形压路面的另一种写法）。
     const float slope = std::min(r.slope[side], 0.f);
-    return r.edgeDh[side] + slope * (lateralAbs - edgeAbs);
+    // 外推距离最多 2 m：再远就交给远景地形（下面按 blend 混合）。不钳的话，
+    // 弯道内侧平台外沿离圆心近、样品的横向投影又偏大，"顺最外带坡度继续走"
+    // 会在外沿外 1 m 处推出一米多的坑（实测 T1 内侧 1.15 m）。
+    const float ext = std::min(std::max(lateralAbs - edgeAbs, 0.f), 2.f);
+    return r.edgeDh[side] + slope * ext;
 }
 
 float Track::TerrainHeightAt(float x, float z) const {

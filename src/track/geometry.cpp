@@ -164,8 +164,8 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             const CrossProfile a = BandsAt(ci, c.samples[k].distance);
             const CrossProfile b = BandsAt(ci, c.samples[j].distance);
             if (!a.valid || !b.valid) continue;
-            const float innerA = a.lateral[edgeIndex] + sign * strip.offset;
-            const float innerB = b.lateral[edgeIndex] + sign * strip.offset;
+            const float innerA = a.lateral[edgeIndex] + sign * strip.OffsetAt(c, c.samples[k].distance);
+            const float innerB = b.lateral[edgeIndex] + sign * strip.OffsetAt(c, c.samples[j].distance);
             const float outerA = innerA + sign * strip.thickness;
             const float outerB = innerB + sign * strip.thickness;
             const Color color = MaterialColor(mat, c.samples[k].distance);

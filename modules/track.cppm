@@ -100,9 +100,24 @@ struct WallStrip {
     float height = 1.1f;
     float thickness = 0.6f;
     float offset = 0.f;
+    float offsetEnd = 0.f;    // 沿 u 线性从 offset 过渡到它（见 core.cppm WallSegment）
+    float u0 = 0.f, u1 = 0.f; // 要素区间：offset 的插值按它归一化
     size_t firstSegment = 0;
     size_t lastSegment = 0;   // 含
     int wall = -1;            // 来自 map.walls 的下标（门禁要按要素核对有没有丢段）
+
+    // 该弧长处的横向偏移：offset → offsetEnd 过渡（区间按要素自己的 u0..u1
+    // 归一化）。**用 smoothstep 而不是线性**：剖面参数在关键帧之间也是
+    // smoothstep，墙的偏移只有走同一条曲线，墙位置才稳得住；线性偏移会在缓冲带
+    // 收放的中间段跟平台外沿错开好几米（实测墙内壁压进路面 6.7 m）。
+    float OffsetAt(const TrackCorridor& c, float distance) const {
+        const float span = u1 - u0;
+        const float t = (span > 1e-6f && c.length > 1e-6f)
+                            ? Clampf((distance / c.length - u0) / span, 0.f, 1.f)
+                            : 0.f;
+        const float s = t * t * (3.f - 2.f * t);
+        return offset + (offsetEnd - offset) * s;
+    }
 };
 
 // 标线要素展开成"逐段"的条带（V4-P2）：与墙同一套归属规则（段中点落在谁的

@@ -247,7 +247,7 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
 
     if (!map.walls.empty()) {
         std::vector<std::uint32_t> corridor, side, material;
-        std::vector<float> u0, u1, offset, height, thickness;
+        std::vector<float> u0, u1, offset, offsetEnd, height, thickness;
         corridor.reserve(map.walls.size());
         for (const WallSegment& w : map.walls) {
             corridor.push_back(static_cast<std::uint32_t>(w.corridor));
@@ -255,6 +255,7 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
             u1.push_back(w.u1);
             side.push_back(static_cast<std::uint32_t>(w.side));
             offset.push_back(w.offset);
+            offsetEnd.push_back(w.offsetEnd);
             height.push_back(w.height);
             thickness.push_back(w.thickness);
             material.push_back(static_cast<std::uint32_t>(w.material));
@@ -266,6 +267,7 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
         walls.set("u1", BlobFromFloats(u1));
         walls.set("side", BlobFromU32s(side));
         walls.set("offset", BlobFromFloats(offset));
+        walls.set("offsetEnd", BlobFromFloats(offsetEnd));
         walls.set("height", BlobFromFloats(height));
         walls.set("thickness", BlobFromFloats(thickness));
         walls.set("material", BlobFromU32s(material));
@@ -522,12 +524,13 @@ MapData LoadMapFromFile(const std::string& path) {
     if (parsed->get("walls", walls)) {
         std::string blob;
         std::vector<std::uint32_t> corridor, side, material;
-        std::vector<float> u0, u1, offset, height, thickness;
+        std::vector<float> u0, u1, offset, offsetEnd, height, thickness;
         if (walls.get("corridor", blob)) corridor = BlobToU32s(blob);
         if (walls.get("u0", blob)) u0 = BlobToFloats(blob);
         if (walls.get("u1", blob)) u1 = BlobToFloats(blob);
         if (walls.get("side", blob)) side = BlobToU32s(blob);
         if (walls.get("offset", blob)) offset = BlobToFloats(blob);
+        if (walls.get("offsetEnd", blob)) offsetEnd = BlobToFloats(blob);
         if (walls.get("height", blob)) height = BlobToFloats(blob);
         if (walls.get("thickness", blob)) thickness = BlobToFloats(blob);
         if (walls.get("material", blob)) material = BlobToU32s(blob);
@@ -538,6 +541,8 @@ MapData LoadMapFromFile(const std::string& path) {
             w.u1 = k < u1.size() ? u1[k] : u0[k];
             w.side = static_cast<WallSide>(U32At(side, k, 0));
             w.offset = k < offset.size() ? offset[k] : 0.f;
+            // 旧文件没有这一列：offsetEnd = offset（常数护栏），行为不变。
+            w.offsetEnd = k < offsetEnd.size() ? offsetEnd[k] : w.offset;
             w.height = k < height.size() ? height[k] : 1.1f;
             w.thickness = k < thickness.size() ? thickness[k] : 0.6f;
             w.material = static_cast<int>(U32At(material, k, 0));
