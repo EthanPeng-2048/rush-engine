@@ -27,6 +27,12 @@ namespace {
 
 const Vec3 kUp{0.f, 1.f, 0.f};
 
+// 出赛道地面网格的采样间距，米。定档依据是 `ground: follows the analytic terrain`
+// 那条门禁的 5 cm 预算（推导写在 main.cpp 里）：2 m 在两张图上最大偏离 2.3 / 4.4 cm，
+// 而且仍然**比玩家真正看到的那张 10 m 视觉地形网格更贴解析面**。再密一档只是把
+// test_circuit 推到 76 万三角形去换几毫米——分辨率按误差预算定，不按"越小越好"。
+constexpr float kGroundMeshStep = 2.f;
+
 Vec3 OnSample(const TrackSample& s, float lateral, float dh) {
     return s.position + s.right * lateral + kUp * dh;
 }
@@ -172,7 +178,108 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
         }
     }
 
-    // ---- 2) 墙/护栏：与网格同一份 WallStrip，逐段一个竖直盒 ----
+    // ---- 2) 出赛道的地面：同一张表面函数的加密三角化 ----
+    //
+    // 在这之前，路面以外**没有任何碰撞体**：车一出赛道，四个轮子的射线全部打空，
+    // 车掉进 floorY-2.5 那张安全平面（还看得见"地面"在脚下几米）。安全平面是给
+    // 几何 bug 兜底的 bug 网（§3.6），不是"正常的下界"；出赛道必须有真地面。
+    //
+    // 这张网格**不是第二份表面**：高度全读 TerrainHeightAt（= 渲染地形网格读的
+    // 同一个函数），只是采样更密。它不需要和路面网格接缝对齐——它本来就压在路面
+    // 之下（平台以内是小 20 cm 的薄壳），是兜底层。
+    {
+        SurfaceMeshDesc ground;
+        ground.materials.resize(1);
+        // 出赛道的物理行为：地表材质表里有 grass 就用它的参数，没有就给一组
+        // 砂土级别的默认值。**不硬编码成沥青**——草地/砂石和沥青的差别正是
+        // 车手跑宽了以后应该立刻感觉到的东西。
+        float groundFriction = 0.55f;
+        float groundRestitution = 0.05f;
+        for (const Material& m : materials_) {
+            if (m.surface == SurfaceClass::Grass) {
+                groundFriction = m.friction;
+                groundRestitution = m.restitution;
+                break;
+            }
+        }
+        ground.materials[0].friction = groundFriction;
+        ground.materials[0].restitution = groundRestitution;
+        ground.materials[0].surface = SurfaceType::Grass;
+
+        // 覆盖范围：所有走廊样品的包围盒 + 一圈余量。车能去的地方就在这里面；
+        // 更远的地方仍然有安全平面兜着（再远已经不是比赛场地了）。
+        float minX = 1e30f, maxX = -1e30f, minZ = 1e30f, maxZ = -1e30f;
+        for (const TrackCorridor& c : corridors_) {
+            for (const TrackSample& s : c.samples) {
+                minX = std::min(minX, s.position.x);
+                maxX = std::max(maxX, s.position.x);
+                minZ = std::min(minZ, s.position.z);
+                maxZ = std::max(maxZ, s.position.z);
+            }
+        }
+        if (maxX > minX && maxZ > minZ) {
+            const float kMargin = 40.f;
+            minX -= kMargin;
+            maxX += kMargin;
+            minZ -= kMargin;
+            maxZ += kMargin;
+            // 网格对齐到世界整格：重烧地图时同一片地形拿到同一批顶点，碰撞面的
+            // 小台阶不会随包围盒的小数位抖动。
+            const int ix0 = static_cast<int>(std::floor(minX / kGroundMeshStep));
+            const int ix1 = static_cast<int>(std::ceil(maxX / kGroundMeshStep));
+            const int iz0 = static_cast<int>(std::floor(minZ / kGroundMeshStep));
+            const int iz1 = static_cast<int>(std::ceil(maxZ / kGroundMeshStep));
+            groundMeshQuads_ = 0;
+            ground.triangles.reserve(static_cast<size_t>((ix1 - ix0) * (iz1 - iz0)) * 2);
+            // 先把整张高度场求出来（顶点复用：一个顶点只问一次地形函数，不是每个
+            // 格子问四次）。TerrainHeightAt 走桶索引，单次是几十条候选。
+            std::vector<float> heights(static_cast<size_t>(ix1 - ix0 + 1) *
+                                       static_cast<size_t>(iz1 - iz0 + 1));
+            const size_t stride = static_cast<size_t>(ix1 - ix0 + 1);
+            for (int iz = iz0; iz <= iz1; ++iz) {
+                for (int ix = ix0; ix <= ix1; ++ix) {
+                    const float x = static_cast<float>(ix) * kGroundMeshStep;
+                    const float z = static_cast<float>(iz) * kGroundMeshStep;
+                    heights[static_cast<size_t>(iz - iz0) * stride +
+                            static_cast<size_t>(ix - ix0)] = TerrainHeightAt(x, z);
+                }
+            }
+            auto at = [&](int ix, int iz) {
+                return Vec3{static_cast<float>(ix) * kGroundMeshStep,
+                            heights[static_cast<size_t>(iz - iz0) * stride +
+                                    static_cast<size_t>(ix - ix0)],
+                            static_cast<float>(iz) * kGroundMeshStep};
+            };
+            for (int iz = iz0; iz < iz1; ++iz) {
+                for (int ix = ix0; ix < ix1; ++ix) {
+                    const Vec3 a = at(ix, iz);
+                    const Vec3 b = at(ix + 1, iz);
+                    const Vec3 c = at(ix, iz + 1);
+                    const Vec3 d = at(ix + 1, iz + 1);
+                    // 绕序与行驶面一致（a,c,b）与（b,c,d）：法线朝上。
+                    SurfaceTriangle t0;
+                    t0.a = a;
+                    t0.b = c;
+                    t0.c = b;
+                    t0.material = 0;
+                    SurfaceTriangle t1;
+                    t1.a = b;
+                    t1.b = c;
+                    t1.c = d;
+                    t1.material = 0;
+                    ground.triangles.push_back(t0);
+                    ground.triangles.push_back(t1);
+                    ++groundMeshQuads_;
+                }
+            }
+            if (!ground.triangles.empty()) {
+                groundMeshAccepted_ = world.AddSurfaceMesh(ground);
+                groundMeshTriangles_ = static_cast<int>(ground.triangles.size());
+            }
+        }
+    }
+
+    // ---- 3) 墙/护栏：与网格同一份 WallStrip，逐段一个竖直盒 ----
     for (const WallStrip& strip : wallStrips_) {
         const int ci = strip.corridor;
         if (ci < 0 || static_cast<size_t>(ci) >= corridors_.size()) continue;

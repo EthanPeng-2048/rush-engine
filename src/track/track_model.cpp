@@ -424,6 +424,7 @@ void Track::Resample(const MapData& map, float spacing) {
         corridors_.push_back(std::move(c));
     }
     totalLength_ = Main().length;
+    BuildTerrainIndex();
     ExpandWalls(map);
     ExpandMarkings(map);
     Tessellate();
@@ -822,6 +823,65 @@ float Track::ApronDh(const TerrainRef& r, bool leftSide, float lateralAbs) const
     return r.edgeDh[side] + slope * ext;
 }
 
+void Track::BuildTerrainIndex() {
+    terrainBuckets_.clear();
+    bucketNx_ = 0;
+    bucketNz_ = 0;
+    if (terrainRefs_.empty()) return;
+
+    constexpr float kBucket = 32.f;
+    // 一条 ref 的**影响半径**：横向外沿 + 交给远景地形的那一格 + blend。超过这个
+    // 距离以后 t = 1、h 恒等于 grid，是哪一条 ref 已经无所谓了（见 TerrainHeightAt）。
+    auto radiusOf = [](const TerrainRef& r) {
+        return r.reach + kTerrainMeshStep + std::max(r.blend, 1.f) + 4.f;
+    };
+
+    float minX = 1e30f, maxX = -1e30f, minZ = 1e30f, maxZ = -1e30f;
+    float maxR = 0.f;
+    for (const TerrainRef& r : terrainRefs_) {
+        minX = std::min(minX, r.position.x);
+        maxX = std::max(maxX, r.position.x);
+        minZ = std::min(minZ, r.position.z);
+        maxZ = std::max(maxZ, r.position.z);
+        maxR = std::max(maxR, radiusOf(r));
+    }
+    bucketOriginX_ = minX - maxR - kBucket;
+    bucketOriginZ_ = minZ - maxR - kBucket;
+    bucketNx_ = static_cast<int>((maxX - minX + 2.f * (maxR + kBucket)) / kBucket) + 2;
+    bucketNz_ = static_cast<int>((maxZ - minZ + 2.f * (maxR + kBucket)) / kBucket) + 2;
+    if (bucketNx_ < 1 || bucketNz_ < 1) {
+        bucketNx_ = 0;
+        bucketNz_ = 0;
+        return;
+    }
+    // 坏数据（blend 写成几千米）别把桶表炸成内存炸弹：退化成全扫。
+    if (static_cast<long long>(bucketNx_) * bucketNz_ > 4000000LL) {
+        bucketNx_ = 0;
+        bucketNz_ = 0;
+        return;
+    }
+    terrainBuckets_.resize(static_cast<size_t>(bucketNx_) * static_cast<size_t>(bucketNz_));
+    auto bucketOf = [&](float v, float origin) {
+        return static_cast<int>((v - origin) / kBucket);
+    };
+    for (size_t i = 0; i < terrainRefs_.size(); ++i) {
+        const TerrainRef& r = terrainRefs_[i];
+        if (!(r.reach > 0.f)) continue;
+        const float rad = radiusOf(r);
+        const int x0 = std::clamp(bucketOf(r.position.x - rad, bucketOriginX_), 0, bucketNx_ - 1);
+        const int x1 = std::clamp(bucketOf(r.position.x + rad, bucketOriginX_), 0, bucketNx_ - 1);
+        const int z0 = std::clamp(bucketOf(r.position.z - rad, bucketOriginZ_), 0, bucketNz_ - 1);
+        const int z1 = std::clamp(bucketOf(r.position.z + rad, bucketOriginZ_), 0, bucketNz_ - 1);
+        for (int iz = z0; iz <= z1; ++iz) {
+            for (int ix = x0; ix <= x1; ++ix) {
+                terrainBuckets_[static_cast<size_t>(iz) * static_cast<size_t>(bucketNx_) +
+                                static_cast<size_t>(ix)]
+                    .push_back(static_cast<int>(i));
+            }
+        }
+    }
+}
+
 float Track::TerrainHeightAt(float x, float z) const {
     const float grid = GridHeightAt(x, z);
     if (terrainRefs_.empty()) return grid;
@@ -832,17 +892,21 @@ float Track::TerrainHeightAt(float x, float z) const {
     //      不能拿"最近样品"代替：R=25 m 的弯里，平台外沿往外 0.25 m 的那一点
     //      离另一条直道的样品可能更近，算出来的横向偏移就是另一个意思；
     //   3) 那条边的 blend（外延多长之后交给作者地形）。
+    //
+    // 候选集来自 bucket 索引（BuildTerrainIndex）：桶表的半径是"这条 ref 还能
+    // 影响结果的最近距离"，所以桶里没有候选就等于直接返回 grid。索引没建成
+    // （空表）时退化成全扫——结果一样，只是慢。
     float ceiling = 1e30f;
     const TerrainRef* near = nullptr;
     float nearSigned = 1e30f;   // 到该 ref 平台外沿的有符号距离（<0 = 在平台内）
     float nearAbs = 0.f;
     bool nearLeft = false;
-    for (const TerrainRef& r : terrainRefs_) {
-        if (!(r.reach > 0.f)) continue;
+    auto consider = [&](const TerrainRef& r) {
+        if (!(r.reach > 0.f)) return;
         const Vec3 delta{x - r.position.x, 0.f, z - r.position.z};
         // 只比横向偏移是不够的：直道上几百米外的样品横向偏移也是 0，它会把整张
         // 地图的最低平台当成这里的天花板（实测把 5 m 高架旁边的地面压到 -0.12 m）。
-        if (std::fabs(Dot(delta, r.forward)) > r.cover) continue;
+        if (std::fabs(Dot(delta, r.forward)) > r.cover) return;
         const float lat = Dot(delta, r.right);
         const float absLat = std::fabs(lat);
         const bool left = lat < 0.f;
@@ -857,6 +921,21 @@ float Track::TerrainHeightAt(float x, float z) const {
             nearAbs = absLat;
             nearLeft = left;
         }
+    };
+    if (!terrainBuckets_.empty() && bucketNx_ > 0 && bucketNz_ > 0) {
+        constexpr float kBucket = 32.f;
+        const int ix = static_cast<int>(std::floor((x - bucketOriginX_) / kBucket));
+        const int iz = static_cast<int>(std::floor((z - bucketOriginZ_) / kBucket));
+        if (ix < 0 || ix >= bucketNx_ || iz < 0 || iz >= bucketNz_) {
+            return std::min(grid, ceiling);
+        }
+        for (const int idx : terrainBuckets_[static_cast<size_t>(iz) *
+                                                 static_cast<size_t>(bucketNx_) +
+                                             static_cast<size_t>(ix)]) {
+            consider(terrainRefs_[static_cast<size_t>(idx)]);
+        }
+    } else {
+        for (const TerrainRef& r : terrainRefs_) consider(r);
     }
 
     if (!near) return std::min(grid, ceiling);

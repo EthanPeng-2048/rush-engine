@@ -269,6 +269,13 @@ public:
     bool SurfaceMeshAccepted() const { return surfaceMeshAccepted_; }
     int SurfaceMeshTriangles() const { return surfaceMeshTriangles_; }
 
+    // 出赛道地面网格（R4）：同一张 TerrainHeightAt 的加密三角化，覆盖所有走廊
+    // 包围盒 + 40 m。在它之前，路面以外没有任何碰撞体，车一出赛道就掉进安全
+    // 平面。门禁据此断言"出赛道有真地面、且它永远压在行驶面之下"。
+    bool GroundMeshAccepted() const { return groundMeshAccepted_; }
+    int GroundMeshTriangles() const { return groundMeshTriangles_; }
+    int GroundMeshQuads() const { return groundMeshQuads_; }
+
     // 渲染用的**顶点法线**：网格构建器与门禁读同一个函数（V4-P8）。
     // corner 顺序同 TrackCell::corner：0=a 左首、1=b 右首、2=c 左末、3=d 右末。
     // 现阶段返回格子平面法线（= 四个角同一个值，也就是"一格一个法线铺满四角"）；
@@ -302,6 +309,11 @@ private:
     void BuildGeometry(const MapData& map, IRenderer& renderer);
     void ExpandWalls(const MapData& map);
     void ExpandMarkings(const MapData& map);
+    // 地形查询的候选索引：terrainRefs_ 是一个样品一条（5000 条量级），每次
+    // TerrainHeightAt 全扫一遍等于把地形查询做成 O(样品数)。渲染地形网格 15k 个
+    // 顶点还能忍，出赛道地面网格要 16 万个顶点——实测 3 m 地面网格光求高度就
+    // 要 70 s。这张桶表把每次查询的候选压到几十条。
+    void BuildTerrainIndex();
     void FindSample(const TrackCorridor& c, float distance, size_t& index, float& t) const;
     const TrackCorridor& Main() const;
 
@@ -352,9 +364,18 @@ private:
     BodyHandle safetyPlane_ = kInvalidBody;
     bool surfaceMeshAccepted_ = false;
     int surfaceMeshTriangles_ = 0;
+    bool groundMeshAccepted_ = false;
+    int groundMeshTriangles_ = 0;
+    int groundMeshQuads_ = 0;
     std::vector<Draw> draws_;
     std::vector<TextureHandle> textures_;
     std::vector<TerrainRef> terrainRefs_;
+    // terrainRefs_ 的均匀桶索引（见 BuildTerrainIndex）。空 = 没建，回退全扫。
+    std::vector<std::vector<int>> terrainBuckets_;
+    float bucketOriginX_ = 0.f;
+    float bucketOriginZ_ = 0.f;
+    int bucketNx_ = 0;
+    int bucketNz_ = 0;
     // 地形高度柱在 Resample 时拷一份：TerrainHeightAt 要能独立算，不回头找 MapData。
     std::vector<float> gridX_, gridZ_, gridY_;
     float spacing_ = 4.f;
