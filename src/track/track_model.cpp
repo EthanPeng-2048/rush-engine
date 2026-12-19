@@ -301,6 +301,22 @@ void Track::Resample(const MapData& map, float spacing) {
         }
         if (outSamples.size() < 3) continue;
 
+        // 开放走廊的末样品必须**正好**落在 total 上。上面的循环按步长推进，最后一步
+        // 剩下的余量不会补：实测 pit 出口的 length 是 700.5 m，末样品在 699.46 m，
+        // 那 1.04 m 的格子（cells_ 只铺到末样品）根本不存在，而 ProfileAt /
+        // PositionAt 在 (699.46, 700.5] 上照常给答案——解析面有、碰撞面没有，
+        // 车从 pit 出口开出去直接掉到 2.5 m 下的安全平面（docs/track-v4.md
+        // 的 A-13；d≈700 m、横向 ±0.4 m 那条缝就是这么来的）。
+        //
+        // 闭环走廊不走这里：它的收尾段由"末样品 → 首样品"那一段负责（Tessellate
+        // 里 d1 = c.length），补一个末样品反而会让收尾段退化成一个点。
+        if (!c.closed && outSamples.back().distance < total - 1e-3f) {
+            TrackSample tail = outSamples.back();
+            tail.position = dense.back();
+            tail.distance = total;
+            outSamples.push_back(tail);
+        }
+
         // ---- 3. 剖面参数：u → 关键帧插值 ----
         // 样品的 u 由弧长给出，剖面是 u 的连续函数；这就是"参数场"的全部含义，
         // 也是收尾段（末样品 → 首样品）不再有台阶的原因。
@@ -541,12 +557,51 @@ void Track::Tessellate() {
     }
 }
 
+// 曲面上任意一点的法线：**只读 (走廊, 弧长, 横向偏移, 朝内方向)**，与"这是哪一格"
+// 无关。这一条是折痕消失的全部原因——相邻格在共享角点上给出的是同一个向量，不是
+// 两个几乎相等的向量（olds：一格一个平面法线铺满四角，docs/never-again.md AP-08）。
+//
+// 两个方向的差法不一样，因为两处几何不一样：
+//   - 沿 u **中心差分**：同一个弧长处该用什么切线，跟格子怎么切无关；中心差分让
+//     法线在段边界的折点两侧连续（单侧差分会随所在格跳）。
+//   - 沿横向 **朝格内单侧差分**：带边界上剖面本来就允许有折角（路缘石是一个台阶），
+//     取两侧平均等于把作者写下的折角抹平。
 Vec3 Track::CellCornerNormal(const TrackCell& cell, int corner) const {
-    // 四个角拿到的是同一个向量——**这就是要修的病**，不是设计：一格一个平面法线
-    // 铺满四个角，相邻格在共享角点上给出不同法线，沿 u 就成了看得见的折痕。
-    // R2 换成解析法线，函数签名不变（渲染器与 G-02 门禁都不用改）。
-    (void)corner;
-    return cell.normal;
+    constexpr float kDu = 0.6f;    // 沿 u 的中心差分半跨，米
+    constexpr float kDl = 0.05f;   // 沿横向的单侧差分步长，米
+    // corner 顺序同 TrackCell::corner：0=a 左首、1=b 右首、2=c 左末、3=d 右末。
+    const bool atEnd = (corner == 2 || corner == 3);
+    const bool highSide = (corner == 1 || corner == 3);
+    const float d = atEnd ? cell.d1 : cell.d0;
+    const CrossProfile cp = BandsAt(cell.corridor, d);
+    if (!cp.valid) return cell.normal;
+    // 横向位置直接由带边界 + 该格在带内切第几片算出来。**不要**回头去投影角点的
+    // 世界坐标：带边界上两个边界可能重合（宽度为 0 的带是合法的），毫米级的投影
+    // 噪声会把角点分到隔壁那条带，法线就跟着跳。
+    const int band = std::clamp(cell.band, 0, kBandBoundaryCount - 2);
+    const float slices = static_cast<float>(std::max(cell.sliceCount, 1));
+    const float s = static_cast<float>(highSide ? cell.slice + 1 : cell.slice) / slices;
+    const float lateral = Lerp(cp.lateral[band], cp.lateral[band + 1], s);
+    const float inward = highSide ? -1.f : 1.f;
+
+    // (弧长, 横向) → 世界点。横向超出剖面时按剖面的钳制值继续（法线在剖面外沿
+    // 依然有定义）；剖面不存在才认输。
+    auto point = [&](float dd, float lat, Vec3& out) {
+        const ProfileHit h = ProfileAt(cell.corridor, dd, lat);
+        const Vec3 c = PositionAt(cell.corridor, dd);
+        const Vec3 r = Normalize(Cross(kUp, ForwardAt(cell.corridor, dd)));
+        out = Vec3{c.x + r.x * h.lateral, h.height, c.z + r.z * h.lateral};
+        return LengthSq(r) > 0.5f;
+    };
+    Vec3 p{}, uBefore{}, uAfter{}, side{};
+    if (!point(d, lateral, p) || !point(d - kDu, lateral, uBefore) ||
+        !point(d + kDu, lateral, uAfter) || !point(d, lateral + inward * kDl, side)) {
+        return kUp;
+    }
+    Vec3 n = Cross(side - p, uAfter - uBefore);
+    if (LengthSq(n) < 1e-14f) return kUp;
+    n = Normalize(n);
+    return n.y < 0.f ? -n : n;
 }
 
 void Track::ExpandWalls(const MapData& map) {
