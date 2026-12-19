@@ -309,6 +309,18 @@ public:
     // 合并出来的静态体清单（门禁数预算；墙的块 band = -1）。
     const std::vector<SlabRun>& Slabs() const { return slabRuns_; }
 
+    // 渲染用的**顶点法线**：网格构建器与门禁读同一个函数（V4-P8）。
+    // corner 顺序同 TrackCell::corner：0=a 左首、1=b 右首、2=c 左末、3=d 右末。
+    // 现阶段返回格子平面法线（= 四个角同一个值，也就是"一格一个法线铺满四角"）；
+    // R2 改成解析法线后，同一处曲面在相邻格共享角点上会得到**同一个法线**，
+    // 沿 u 的折痕才消失（docs/track-surface-rework.md §3.3，never-again AP-08）。
+    Vec3 CellCornerNormal(const TrackCell& cell, int corner) const;
+
+    // 安全平面（floorY − 2.5 那张兜底地板）的 body。门禁据此断言"正常驾驶时
+    // 任何轮子的任何接触点都不得出现在它上面"（docs/track-surface-rework.md §3.6）：
+    // 打到它就是几何有洞，不是"正常的下限"。
+    BodyHandle SafetyPlaneBody() const { return safetyPlane_; }
+
     // 地形网格在 (x,z) 的高度（V4-P2：SurfacePointAt 的网格版）。
     //   - 平台以内：表面函数 - kTerrainShell（网格要在路面底下，别和路面抢 z）
     //   - 平台之外：表面函数本身（= 解析外延 + 作者地形），所以草地与路肩外沿
@@ -378,6 +390,7 @@ private:
     std::vector<TrackCell> cells_;
     std::vector<SlabRun> slabRuns_;
     std::vector<BodyHandle> bodyHandles_;
+    BodyHandle safetyPlane_ = kInvalidBody;
     std::vector<Draw> draws_;
     std::vector<TextureHandle> textures_;
     std::vector<TerrainRef> terrainRefs_;

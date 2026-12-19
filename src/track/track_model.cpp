@@ -542,6 +542,14 @@ void Track::Tessellate() {
     }
 }
 
+Vec3 Track::CellCornerNormal(const TrackCell& cell, int corner) const {
+    // 四个角拿到的是同一个向量——**这就是要修的病**，不是设计：一格一个平面法线
+    // 铺满四个角，相邻格在共享角点上给出不同法线，沿 u 就成了看得见的折痕。
+    // R2 换成解析法线，函数签名不变（渲染器与 G-02 门禁都不用改）。
+    (void)corner;
+    return cell.normal;
+}
+
 void Track::ExpandWalls(const MapData& map) {
     wallStrips_.clear();
     for (const WallSegment& w : map.walls) {

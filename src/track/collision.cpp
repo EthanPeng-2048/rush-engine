@@ -150,8 +150,10 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
     ground.mass = 0.f;
     ground.friction = 0.7f;
     ground.userData = SurfaceTag(SurfaceType::Grass);
-    if (auto id = world.CreateBody(ground)) bodyHandles_.push_back(*id);
-
+    if (auto id = world.CreateBody(ground)) {
+        safetyPlane_ = *id;
+        bodyHandles_.push_back(*id);
+    }
     slabRuns_.clear();
 
     // 合并中的一块。格子首尾相接（前一块的 c/d 就是后一块的 a/b），所以累积

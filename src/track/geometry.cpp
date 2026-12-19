@@ -37,15 +37,23 @@ Color MaterialColor(const Material& m, float arcLength) {
 // a,b 沿 +right、a,c 沿 +forward 时 Cross(b-a, c-a) = Cross(right, forward) = -up，
 // 所以三角形要按 (a, c, b) 发——反着发在 rlgl 的默认背面剔除下等于路面整片消失：
 // 导出 OBJ 有面、物理能开、headless 门禁全绿，只有真机上什么都看不见。
-void PushQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
-              const Vec3& normal, const Color& color, float u0, float u1, float v0, float v1) {
+// 同上，但四个角各带自己的法线。曲面必须走这条：法线是连续的（解析值），
+// 同一格四角本来就不一样，一格一个法线铺满四角等于把曲面画成折面（AP-08）。
+void PushQuadN(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
+               const Vec3* n, const Color& color, float u0, float u1, float v0, float v1) {
     chunker.Reserve(4);
-    const uint32_t ia = chunker.Push(a, normal, u0, v0, color);
-    const uint32_t ib = chunker.Push(b, normal, u1, v0, color);
-    const uint32_t ic = chunker.Push(c, normal, u0, v1, color);
-    const uint32_t id = chunker.Push(d, normal, u1, v1, color);
+    const uint32_t ia = chunker.Push(a, n[0], u0, v0, color);
+    const uint32_t ib = chunker.Push(b, n[1], u1, v0, color);
+    const uint32_t ic = chunker.Push(c, n[2], u0, v1, color);
+    const uint32_t id = chunker.Push(d, n[3], u1, v1, color);
     chunker.PushTriangle(ia, ic, ib);
     chunker.PushTriangle(ib, ic, id);
+}
+
+void PushQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
+              const Vec3& normal, const Color& color, float u0, float u1, float v0, float v1) {
+    const Vec3 n[4] = {normal, normal, normal, normal};
+    PushQuadN(chunker, a, b, c, d, n, color, u0, u1, v0, v1);
 }
 
 // 同上，但四个角各带自己的颜色。环境/远景色这类**连续渐变色**必须走这条：
@@ -93,12 +101,28 @@ Vec3 OnSample(const TrackSample& s, float lateral, float dh) {
 // 条纹周期就跟着采样间距跑：直道上 4 m 一格几乎看不出变化，急弯里 1.5 m 一格
 // 变飞快 —— 真机上看就是"路肩条纹越靠弯里越密"。切开后周期只由 altPeriod 决定。
 void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
-                   const Vec3& d, const Vec3& normal, const Material& mat, float d0, float d1,
+                   const Vec3& d, const Vec3* n, const Material& mat, float d0, float d1,
                    float u0, float u1) {
     const float period = mat.altPeriod;
     const float span = d1 - d0;
+    // 法线沿 u 线性插值（a→c 是一条边，b→d 是另一条）。四角法线相同时原样返回，
+    // 所以只是把"一格一个法线"换成"四角各一个"，输出逐位不变。
+    auto normAt = [&](int side, float t) {
+        const Vec3 from = n[side];
+        const Vec3 to = n[side + 2];
+        if (LengthSq(to - from) < 1e-12f) return from;
+        const Vec3 v = from + (to - from) * t;
+        return LengthSq(v) > 1e-12f ? Normalize(v) : from;
+    };
+    auto emit = [&](float t0, float t1, float arcMid, float v0, float v1) {
+        const Vec3 quad[4] = {a + (c - a) * t0, b + (d - b) * t0, a + (c - a) * t1,
+                              b + (d - b) * t1};
+        const Vec3 nq[4] = {normAt(0, t0), normAt(1, t0), normAt(0, t1), normAt(1, t1)};
+        PushQuadN(chunker, quad[0], quad[1], quad[2], quad[3], nq, MaterialColor(mat, arcMid), u0,
+                  u1, v0, v1);
+    };
     if (!(period > 1e-3f) || std::fabs(span) < 1e-4f) {
-        PushQuad(chunker, a, b, c, d, normal, MaterialColor(mat, 0.5f * (d0 + d1)), u0, u1, d0, d1);
+        emit(0.f, 1.f, 0.5f * (d0 + d1), d0, d1);
         return;
     }
     // 切点 = 每个周期边界（最多 64 刀，防止坏材质把顶点数炸掉）。
@@ -108,16 +132,11 @@ void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec
         const bool done = (span > 0.f) ? (cut >= d1 - 1e-4f) : (cut <= d1 + 1e-4f);
         if (done) break;
         const float next = cut;
-        const float t0 = (prev - d0) / span;
-        const float t1 = (next - d0) / span;
-        PushQuad(chunker, a + (c - a) * t0, b + (d - b) * t0, a + (c - a) * t1, b + (d - b) * t1,
-                 normal, MaterialColor(mat, 0.5f * (prev + next)), u0, u1, prev, next);
+        emit((prev - d0) / span, (next - d0) / span, 0.5f * (prev + next), prev, next);
         prev = next;
         cut += (span > 0.f) ? period : -period;
     }
-    const float t0 = (prev - d0) / span;
-    PushQuad(chunker, a + (c - a) * t0, b + (d - b) * t0, c, d, normal,
-             MaterialColor(mat, 0.5f * (prev + d1)), u0, u1, prev, d1);
+    emit((prev - d0) / span, 1.f, 0.5f * (prev + d1), prev, d1);
 }
 
 }  // namespace
@@ -152,8 +171,11 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             continue;
         }
         const Material& mat = materials_[static_cast<size_t>(cell.material)];
-        PushStripQuad(strips, cell.corner[0], cell.corner[1], cell.corner[2], cell.corner[3],
-                      cell.normal, mat, cell.d0, cell.d1, cell.u0, cell.u1);
+        // 法线走 CellCornerNormal（渲染器与门禁共读同一个函数），四角各取一次。
+        const Vec3 n[4] = {CellCornerNormal(cell, 0), CellCornerNormal(cell, 1),
+                           CellCornerNormal(cell, 2), CellCornerNormal(cell, 3)};
+        PushStripQuad(strips, cell.corner[0], cell.corner[1], cell.corner[2], cell.corner[3], n,
+                      mat, cell.d0, cell.d1, cell.u0, cell.u1);
     }
 
     // 墙/护栏：要素表 → 逐**段**条带（段 k = 样品 k → k+1，闭环最后一段回到 0）。
