@@ -176,8 +176,16 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             const Vec3 top = kUp * strip.height;
             PushWallFace(barriers, inA, inB, strip.height, color);
             PushWallFace(barriers, outA, outB, strip.height, color);
-            PushQuad(barriers, inA + top, outA + top, inB + top, outB + top, kUp, color, 0.f, 1.f,
-                     0.f, 1.f);
+            // 顶面：PushQuad 的约定是"a→b 沿 +right、a→c 沿 +forward"才朝上。墙的
+            // 内外方向在一侧恰好是 +right、在另一侧是 -right，所以顶面必须**按横向
+            // 从右到左**发（而不是"从内到外"）：否则有一侧的顶面法线朝下，被背面
+            // 剔除吃掉——真机症状就是"只有一道护栏看得到顶面"（实测朝下的顶面
+            // 1304 个全在 lateral<0 那一侧，另一侧 0 个）。
+            const Vec3 ta = strip.left ? outA + top : inA + top;
+            const Vec3 tb = strip.left ? inA + top : outA + top;
+            const Vec3 tc = strip.left ? outB + top : inB + top;
+            const Vec3 td = strip.left ? inB + top : outB + top;
+            PushQuad(barriers, ta, tb, tc, td, kUp, color, 0.f, 1.f, 0.f, 1.f);
         }
     }
     upload(strips, kInvalidTexture);
