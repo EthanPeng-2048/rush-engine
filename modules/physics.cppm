@@ -162,17 +162,15 @@ inline bool HasCapability(PhysicsCapability set, PhysicsCapability flag) {
 }
 
 // Unified physics/collision interface. The vehicle model drives the world
-// through this interface only, so qu3e can be swapped for Jolt (CCD, convex
+// through this interface only, so the backend can be swapped (CCD, convex
 // hulls) without touching gameplay code.
 //
 // Error contract (rush::Result = exstl::Result, no exceptions):
 //  - Fallible body ops return Result; invalid handles are errors on RPC
-//    (EX_FAIL). Qu3e/Nudge adapters always succeed — invalid handles yield
-//    default/sentinel values wrapped as success (compat layer, no failure
-//    branch). Raycast miss is not an error (RayHit.hit == false).
+//    (EX_FAIL). Raycast miss is not an error (RayHit.hit == false).
 //  - Hot-path callers should use value_or / discard Result<void>; creation
 //    paths may inspect the error. L1 physics cores stay assert/bool only —
-//    Result lives in this L2 interface, not inside qu3e/nudge/rpc*.
+//    Result lives in this L2 interface, not inside rpc*.
 class IPhysicsWorld {
 public:
     virtual ~IPhysicsWorld() = default;
@@ -185,9 +183,9 @@ public:
 
     // 加入一张静态三角网格碰撞面。成功时返回 true：此后射线与接触都由这张网格
     // 提供，调用方不再需要（也不许）为同一张曲面建盒子。
-    // 返回 false = 该后端没有网格支持。qu3e / nudge 就是这一档（它们在这条路上
-    // 被移除，见 docs/track-surface-rework.md §4.2），所以默认实现返回 false，
-    // 而不是让每个适配器各写一遍"我做不到"。
+    // 返回 false = 该后端没有网格支持。默认实现返回 false，而不是让每个适配器
+    // 各写一遍"我做不到"；RPC 覆盖它并返回 true（docs/track-surface-rework.md
+    // §3.2 c）。
     virtual bool AddSurfaceMesh(const SurfaceMeshDesc& mesh) {
         (void)mesh;
         return false;
@@ -222,11 +220,11 @@ public:
     virtual RayHit Raycast(const Vec3& origin, const Vec3& direction, float maxDistance,
                            BodyHandle ignore = kInvalidBody) const = 0;
 
-    // Batch raycast: `count` rays sharing one direction and maxDistance (the
-    // suspension hot path — 4 wheel hardpoints cast straight down). RPC
-    // traverses the broadphase once for all rays; qu3e/nudge loop the single-
-    // ray query. Same results as `count` Raycast calls; each `out[j]` holds
-    // that ray's closest hit (miss keeps hit == false). count <= 32.
+    // Batch raycast: `count` rays sharing one direction and maxDistance. The
+    // backend traverses its accelerators once for all rays (RPC: static grid,
+    // dynamic index and meshes each answer for every ray). Same results as
+    // `count` Raycast calls; each `out[j]` holds that ray's closest hit (miss
+    // keeps hit == false). count <= 32.
     virtual void RaycastBatch(const Vec3* origins, const Vec3& direction, float maxDistance,
                               int count, BodyHandle ignore, RayHit* out) const = 0;
 
@@ -288,9 +286,9 @@ public:
     virtual void SetDiagnostics(bool on) { (void)on; }
 
     // --- Contact friction / extended raycast ------------------------------
-    // RPC forwards these straight to rush-physics-core. Qu3e/Nudge forward
-    // where the stock engine exposes the data; otherwise the adapter uses the
-    // generic path (MixFriction / BodyDesc cache). See Capabilities().
+    // RPC forwards these straight to rush-physics-core. A backend that cannot
+    // expose the data uses the generic path (MixFriction / BodyDesc cache).
+    // See Capabilities().
 
     [[nodiscard]] virtual PhysicsCapability Capabilities() const = 0;
 
@@ -309,120 +307,14 @@ public:
 
 
 
-// qu3e adapter implementing IPhysicsWorld. Chassis + track boundaries are
-// boxes; suspension uses Raycast. Contact points are captured for damage
-// part mapping. Swappable for a Jolt adapter later.
-class Qu3eWorld final : public IPhysicsWorld {
-public:
-    // stepDt: q3Scene advances this fixed dt on every Step() — pass the game's
-    // physics rate ([physics] hz) so the setting is real, not cosmetic.
-    explicit Qu3eWorld(float stepDt = 1.f / 240.f);
-    ~Qu3eWorld() override;
-
-    void SetGravity(const Vec3& gravity) override;
-    void Step(float dt) override;
-
-    rush::Result<BodyHandle> CreateBody(const BodyDesc& desc) override;
-    rush::Result<void> DestroyBody(BodyHandle body) override;
-
-    rush::Result<Transform> GetTransform(BodyHandle body) const override;
-    rush::Result<void> SetTransform(BodyHandle body, const Transform& transform) override;
-
-    rush::Result<Vec3> GetLinearVelocity(BodyHandle body) const override;
-    rush::Result<Vec3> GetAngularVelocity(BodyHandle body) const override;
-    rush::Result<void> SetLinearVelocity(BodyHandle body, const Vec3& velocity) override;
-    rush::Result<void> SetAngularVelocity(BodyHandle body, const Vec3& velocity) override;
-    rush::Result<Vec3> GetVelocityAtPoint(BodyHandle body, const Vec3& worldPoint) const override;
-    rush::Result<ChassisSnapshot> FetchChassis(BodyHandle body) const override;
-
-    rush::Result<void> ApplyForce(BodyHandle body, const Vec3& force,
-                                  const Vec3& worldPoint) override;
-    rush::Result<void> ApplyImpulse(BodyHandle body, const Vec3& impulse,
-                                    const Vec3& worldPoint) override;
-    rush::Result<void> ApplyTorque(BodyHandle body, const Vec3& torque) override;
-
-    RayHit Raycast(const Vec3& origin, const Vec3& direction, float maxDistance,
-                   BodyHandle ignore) const override;
-
-    void RaycastBatch(const Vec3* origins, const Vec3& direction, float maxDistance, int count,
-                      BodyHandle ignore, RayHit* out) const override;
-
-    std::vector<ContactEvent> DrainContacts() override;
-
-    PhysicsCapability Capabilities() const override;
-    rush::Result<float> GetFriction(BodyHandle body) const override;
-    rush::Result<void> SetFriction(BodyHandle body, float friction) override;
-    rush::Result<float> GetContactFriction(BodyHandle a, BodyHandle b) const override;
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
-
-
-
-
-// nudge implementation of IPhysicsWorld. Boxes + raycast + contact summaries
-// cover the vehicle/track needs; surface tags ride nudge's material palette
-// (Material.user_data), so RayHit / ContactEvent report them like qu3e's
-// per-body userData. Force/torque accumulate into velocity deltas because
-// nudge exposes no force API; rotation sets recreate the body (no setter).
-// Friction: create-time BodyParams only — SetFriction is compat (queries).
-class NudgeWorld final : public IPhysicsWorld {
-public:
-    NudgeWorld();
-    ~NudgeWorld() override;
-
-    void SetGravity(const Vec3& gravity) override;
-    void Step(float dt) override;
-
-    rush::Result<BodyHandle> CreateBody(const BodyDesc& desc) override;
-    rush::Result<void> DestroyBody(BodyHandle body) override;
-
-    rush::Result<Transform> GetTransform(BodyHandle body) const override;
-    rush::Result<void> SetTransform(BodyHandle body, const Transform& transform) override;
-
-    rush::Result<Vec3> GetLinearVelocity(BodyHandle body) const override;
-    rush::Result<Vec3> GetAngularVelocity(BodyHandle body) const override;
-    rush::Result<void> SetLinearVelocity(BodyHandle body, const Vec3& velocity) override;
-    rush::Result<void> SetAngularVelocity(BodyHandle body, const Vec3& velocity) override;
-    rush::Result<Vec3> GetVelocityAtPoint(BodyHandle body, const Vec3& worldPoint) const override;
-    rush::Result<ChassisSnapshot> FetchChassis(BodyHandle body) const override;
-
-    rush::Result<void> ApplyForce(BodyHandle body, const Vec3& force,
-                                  const Vec3& worldPoint) override;
-    rush::Result<void> ApplyImpulse(BodyHandle body, const Vec3& impulse,
-                                    const Vec3& worldPoint) override;
-    rush::Result<void> ApplyTorque(BodyHandle body, const Vec3& torque) override;
-
-    RayHit Raycast(const Vec3& origin, const Vec3& direction, float maxDistance,
-                   BodyHandle ignore = kInvalidBody) const override;
-
-    void RaycastBatch(const Vec3* origins, const Vec3& direction, float maxDistance, int count,
-                      BodyHandle ignore, RayHit* out) const override;
-
-    std::vector<ContactEvent> DrainContacts() override;
-
-    PhysicsCapability Capabilities() const override;
-    rush::Result<float> GetFriction(BodyHandle body) const override;
-    rush::Result<void> SetFriction(BodyHandle body, float friction) override;
-    rush::Result<float> GetContactFriction(BodyHandle a, BodyHandle b) const override;
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
-
-
-
-
-// Rush Physics Core — first-party fork of qu3e (symbols rpc*), peer to
-// Qu3eWorld / NudgeWorld under [physics] engine. Deep-customization
-// **collision** backend only (island step, solver, queries). Vehicle
-// dynamics stay on the shared Vehicle API in L2 and never move into
+// Rush Physics Core — first-party fork of qu3e (symbols rpc*), and the ONLY
+// collision backend (docs/track-surface-rework.md §4.1: qu3e and nudge were
+// removed rather than upgraded — neither can express a triangle-mesh surface
+// and nudge’s convex-hull capability never paid for its runtime cost).
+// Vehicle dynamics stay on the shared Vehicle API in L2 and never move into
 // rush-physics-core (see third_party/rush-physics-core/vehicle/README.md).
 // Contact friction / raycast extras forward straight to rpc* native data.
-// Unlike the qu3e/nudge compat adapters, RPC reports invalid handles and
+// Unlike the compat adapters it replaces, RPC reports invalid handles and
 // bad BodyDesc fields as rush::Result errors (EX_FAIL).
 class RushPhysicsCore final : public IPhysicsWorld {
 public:
@@ -936,13 +828,13 @@ struct VehicleParams {
     float trackWidth = 1.58f;
     float wheelRadius = 0.33f;
 
-    // Legacy single collision box (nudge backend / fallback; qu3e/rpc use
-    // the multi-box layout below when partBoxes is populated).
+    // Legacy single collision box (fallback only: used when partBoxes is
+    // empty, otherwise the multi-box layout below replaces it).
     float chassisHalfX = 0.72f;       // half width [m]
     float chassisHalfY = 0.22f;       // half height [m]
     float chassisHalfZ = 1.85f;       // half length [m]
 
-    // Composite collision layout (qu3e/rpc): one box per CarPart plus the
+    // Composite collision layout: one box per CarPart plus the
     // main chassis box. Sidepods position.x is the symmetric +/- offset.
     // The main box carries no part tag (damage maps it via the fallback).
     std::array<PartBoxDesc, 4> partBoxes{{
@@ -1378,9 +1270,9 @@ struct VehicleSnapshotState {
 };
 
 // ============================================================================
-// Chassis rigid body + 4 raycast-suspension wheels + combined-slip tires.
+// Chassis rigid body + 4 suspended wheels + combined-slip tires.
 // Orchestrates the components; all physics goes through IPhysicsWorld so the
-// collision backend is replaceable (qu3e today, Jolt later).
+// collision backend stays replaceable.
 class Vehicle {
 public:
     Vehicle() = default;

@@ -14,7 +14,6 @@ module;
 #include "rpc.h"
 #include "dynamics/rpcContact.h"
 #include "common/rpcWorkerPool.h"
-#include "raycast_probe.h"
 
 module rush.engine.physics;
 import rush.engine.core;
@@ -281,7 +280,6 @@ public:
     // buried in a barrier still has the road underneath it.
     RayHit insideCandidate;
     bool sawInside = false;
-    uint64_t leafTests = 0;  // TEMP probe
 
     // Final answer: the closest real hit, else the buried report, else a miss.
     RayHit Finish() const {
@@ -294,7 +292,6 @@ public:
     }
 
     bool ReportShape(rpcBox* box) override {
-        ++leafTests;  // TEMP probe
         const auto it = boxToBody->find(box);
         if (it != boxToBody->end() && it->second == ignore) return true;
 
@@ -351,7 +348,6 @@ public:
     // same ray wins over them (see Finish()).
     RayHit insideCandidate[32];
     bool sawInside[32] = {};
-    uint64_t leafTests = 0;  // TEMP probe
 
     RayHit Finish(int rayIndex) const {
         const RayHit& result = results[rayIndex];
@@ -369,7 +365,6 @@ public:
     }
 
     bool ReportShape(rpcBox* box, int rayIndex, rpcRaycastData* ray) override {
-        ++leafTests;  // TEMP probe
         const auto it = boxToBody->find(box);
         if (it != boxToBody->end() && it->second == ignore) return true;
 
@@ -908,10 +903,7 @@ RayHit RushPhysicsCore::Raycast(const Vec3& origin, const Vec3& direction, float
     callback.maxDistance = maxDistance;
     callback.ignore = ignore;
     callback.boxToBody = &impl_->boxToBody;
-    const auto t0 = std::chrono::steady_clock::now();  // TEMP probe
     impl_->scene.RayCast(&callback, ray, ignore == kInvalidBody ? nullptr : impl_->bodies.Get(ignore));
-    RpcRaycastProbeAdd(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
-                       callback.leafTests);
     return callback.Finish();
 }
 
@@ -929,14 +921,8 @@ void RushPhysicsCore::RaycastBatch(const Vec3* origins, const Vec3& direction, f
     callback.maxDistance = maxDistance;
     callback.ignore = ignore;
     callback.boxToBody = &impl_->boxToBody;
-    const auto t0 = std::chrono::steady_clock::now();  // TEMP probe
-    const u64 nodesBefore = impl_->scene.BroadphaseTree( ).QueryNodeVisits( );
     impl_->scene.RayCastBatch(&callback, rays, count,
                              ignore == kInvalidBody ? nullptr : impl_->bodies.Get(ignore));
-    const double nodes = static_cast<double>( impl_->scene.BroadphaseTree( ).QueryNodeVisits( ) - nodesBefore );
-    // Probe reports per-ray-equivalent numbers (amortized over count).
-    RpcRaycastProbeAdd(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / count,
-                       static_cast<double>(callback.leafTests) / count, nodes / count);
     for (int j = 0; j < count; ++j) out[j] = callback.Finish(j);
 }
 
