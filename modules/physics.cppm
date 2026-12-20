@@ -243,13 +243,11 @@ public:
     //
     // `depth` 是穿透深度（>0）。悬挂把它当压缩量用：探针球放在**全伸展**位置，
     // 穿透多少就是压缩多少——这也是为什么不需要再从射线长度反推行程。
+    //
+    // 纯虚：给它一个"返回未命中"的默认实现，漏实现就是四轮永远腾空、车直接穿地，
+    // 而且编译器和测试都不会响（只有真机上"车掉下去"）。
     virtual WheelContact ProbeWheel(const Vec3& center, float radius,
-                                    BodyHandle ignore = kInvalidBody) const {
-        (void)center;
-        (void)radius;
-        (void)ignore;
-        return WheelContact{};
-    }
+                                    BodyHandle ignore = kInvalidBody) const = 0;
 
     // Optional parallel island solving (RPC backend). Bit-identical numerics
     // to serial — only execution order changes. Default off: deterministic

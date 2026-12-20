@@ -714,8 +714,8 @@ rush::Result<Transform> RushPhysicsCore::GetTransform(BodyHandle handle) const {
 rush::Result<void> RushPhysicsCore::SetTransform(BodyHandle handle, const Transform& transform) {
     EX_TRY(body, FindBody(impl_->bodies, handle));
     // GetTransform() hands back the body ORIGIN, SetTransform() wants the mass
-    // center (see the qu3e adapter) — fold the offset back in or every set
-    // shifts a dynamic body by R * localCenter.
+    // center — fold the offset back in or every set shifts a dynamic body by
+    // R * localCenter.
     const Vec3 center =
         transform.position + Rotate(transform.rotation, FromRpc((*body)->GetLocalCenter()));
     const Quat& q = transform.rotation;
