@@ -549,22 +549,24 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
     // compression difference. Total axle load and net force are unchanged;
     // the correction becomes roll moment through the wheel contact offsets,
     // and front/rear bar ratio tunes the roll stiffness split = balance.
-    const float arbF = params_.kArbF *
-                       (st_.corner[kFrontLeft].compression - st_.corner[kFrontRight].compression);
+    // Only grounded corners preload the bar. `compression` is deliberately kept
+    // across an airborne frame (see above) so the damper derivative does not see
+    // a fake instant compression, but an unloaded corner must not tilt the bar.
+    const auto barCompression = [&](int i) {
+        return st_.corner[i].grounded ? st_.corner[i].compression : 0.f;
+    };
+    const float arbF = params_.kArbF * (barCompression(kFrontLeft) - barCompression(kFrontRight));
     st_.corner[kFrontLeft].load -= arbF;
     st_.corner[kFrontRight].load += arbF;
-    const float arbR = params_.kArbR *
-                       (st_.corner[kRearLeft].compression - st_.corner[kRearRight].compression);
+    const float arbR = params_.kArbR * (barCompression(kRearLeft) - barCompression(kRearRight));
     st_.corner[kRearLeft].load -= arbR;
     st_.corner[kRearRight].load += arbR;
     for (int i = 0; i < 4; ++i) st_.corner[i].load = std::max(0.f, st_.corner[i].load);
 
     // Simplified camber: static negative camber plus body roll claw-back,
     // per axle.
-    const float rollF =
-        (st_.corner[kFrontLeft].compression - st_.corner[kFrontRight].compression) / trackWidth;
-    const float rollR =
-        (st_.corner[kRearLeft].compression - st_.corner[kRearRight].compression) / trackWidth;
+    const float rollF = (barCompression(kFrontLeft) - barCompression(kFrontRight)) / trackWidth;
+    const float rollR = (barCompression(kRearLeft) - barCompression(kRearRight)) / trackWidth;
     const float camberShiftF = (params_.camberGainF - 1.f) * rollF;
     const float camberShiftR = (params_.camberGainR - 1.f) * rollR;
     camber[0] = params_.camberStaticF + camberShiftF;

@@ -422,15 +422,20 @@ bool rpcTriMesh::SphereContact( const rpcVec3& center, r32 radius, Hit* out, i32
 		return false;
 
 	// Broad phase box. The vertical margin is NOT just the radius: a sphere that
-	// sank below the sheet must still find the triangles ABOVE it, and how far
-	// it can sink before the strut (and the safety plane) give up is bounded by
-	// the suspension travel (~0.27 m) plus the bump stop. 1.5 m is two orders of
-	// magnitude past that, so this margin is not a silent cliff — anything
-	// deeper is already a geometry bug.
-	const r32 kDeepContact = r32( 1.5 );
+	// sank below the sheet must still find the triangles ABOVE it, so the query
+	// reaches up as well as down.
+	//
+	// That reach has to stay bounded, because a plane above the centre is
+	// indistinguishable from a plane the sphere sank through: with a 1.5 m reach,
+	// a bridge deck 1.4 m over the wheel read as "sunk 1.4 m", won the deepest
+	// comparison against the road underneath it, and put all four corners at full
+	// bump stop. Half a metre is already twice the suspension travel (0.27 m): a
+	// wheel cannot sink further and still be a wheel, and nothing that low can be
+	// a ceiling over a car.
+	const r32 kMaxSink = r32( 0.5 );
 	rpcAABB query;
-	query.min = rpcVec3( center.x - radius, center.y - radius - kDeepContact, center.z - radius );
-	query.max = rpcVec3( center.x + radius, center.y + radius + kDeepContact, center.z + radius );
+	query.min = rpcVec3( center.x - radius, center.y - radius, center.z - radius );
+	query.max = rpcVec3( center.x + radius, center.y + radius + kMaxSink, center.z + radius );
 
 	r32 deepest = RPC_R32_MAX;
 	i32 bestTri = -1;
@@ -462,6 +467,9 @@ bool rpcTriMesh::SphereContact( const rpcVec3& center, r32 radius, Hit* out, i32
 				// Below the plane s is negative and the contact only gets deeper;
 				// above it, more than one radius away means no contact.
 				if ( s > radius )
+					continue;
+				// Deeper than a wheel can sink is not this sheet - see kMaxSink.
+				if ( s < -( radius + kMaxSink ) )
 					continue;
 
 				const rpcVec3 onPlane = center - t.n * s;

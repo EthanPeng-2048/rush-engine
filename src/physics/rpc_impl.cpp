@@ -823,7 +823,11 @@ WheelContact RushPhysicsCore::ProbeWheel(const Vec3& center, float radius,
     out.point = FromRpc(hit.point);
     out.normal = FromRpc(hit.normal);
     out.depth = -hit.separation;
-    out.userData = hit.shape ? const_cast<rpcBox*>(hit.shape)->GetUserdata() : nullptr;
+    // userData only means "surface class" on a mesh proxy box; on a body box it
+    // is a part tag, and reading part 1/2 as a surface reported Grass/Gravel
+    // grip when a wheel was standing on another car. Same guard as the ray path.
+    const bool surfaceProxy = hit.shape && hit.shape->meshMaterial >= 0;
+    out.userData = surfaceProxy ? const_cast<rpcBox*>(hit.shape)->GetUserdata() : nullptr;
     out.friction = hit.shape ? hit.shape->friction : 0.f;
     return out;
 }

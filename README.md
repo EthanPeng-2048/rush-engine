@@ -9,7 +9,7 @@ asynchronous event-driven runtime. Used by [Apex Rush Online](https://github.com
 modules/          C++20 named modules: rush.engine.{core,physics,render,events,job,runtime}
 src/              implementation (physics adapters, vehicle, config/map IO, jobs)
 include/rush/     umbrella headers where needed (e.g. rush/rush.h)
-third_party/      L1 flat siblings: exstl · kvrec · qu3e · nudge · rush-physics-core
+third_party/      L1 flat siblings: exstl · kvrec · rush-physics-core
 ```
 
 Layering (host repo docs: `../docs/architecture.md`):
@@ -30,15 +30,19 @@ ctest --test-dir build
 
 Requires C++23 (`std::expected`) and module scanning. [exstl](https://github.com/neuralnet-cpp-dev/exstl) is vendored under `third_party/exstl`.
 
-## Physics backends
+## Physics backend
 
-Configured by the game via `[physics] engine`:
+One backend: `RushPhysicsCore` (`rpc*` symbols), the `rush-physics-core` fork under
+`third_party/`. qu3e and nudge were removed in v2.0.0 — neither can represent the
+triangular-mesh road surface the game is built on, and keeping a second solver
+alive meant every collision feature had to be written twice
+(see `../docs/track-surface-rework.md` §4). `IPhysicsWorld` stays an interface
+because the vehicle layer is tested against fakes, not because a second
+implementation is planned.
 
-| Name | Adapter | Notes |
-|------|---------|--------|
-| qu3e (default) | `Qu3eWorld` | Stock qu3e |
-| nudge | `NudgeWorld` | Feature superset; much slower in bench |
-| rpc | `RushPhysicsCore` | `rush-physics-core` fork (`rpc*` symbols) |
+Wheel contact is a **sphere probe query** (`IPhysicsWorld::ProbeWheel`), not a
+rigid wheel body: a body there would give the same vertical degree of freedom two
+force laws (spring + solver contact) and the seam impulses that come with them.
 
 ## License
 
