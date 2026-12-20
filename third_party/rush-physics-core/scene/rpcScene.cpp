@@ -919,47 +919,6 @@ void rpcScene::RayCast( rpcQueryCallback *cb, rpcRaycastData& rayCast, const rpc
 	RaycastMeshes( cb, rayCast, ignore );
 }
 
-//--------------------------------------------------------------------------------------------------
-void rpcScene::RayCastBatch( rpcQueryCallback *cb, rpcRaycastData* rayCasts, i32 count,
-                            const rpcBody* ignore ) const
-{
-	if ( m_rayStrategy == rpcRayStrategy::Indexed && m_staticRayIndex && m_dynamicRayIndex )
-	{
-		// Each ray keeps its own closest-hit state, so the per-ray result stays
-		// identical to `count` separate RayCast calls; the sweep amortises its
-		// population walk across the whole batch.
-		m_staticRayIndex->RaycastBatch( cb, rayCasts, count );
-		m_dynamicRayIndex->RaycastBatch( cb, rayCasts, count );
-		RaycastMeshesBatch( cb, rayCasts, count, ignore );
-		return;
-	}
-
-	struct SceneQueryWrapper
-	{
-		bool TreeCallBack( i32 id, i32 rayIndex )
-		{
-			rpcBox *box = (rpcBox *)broadPhase->m_tree.GetUserData( id );
-
-			if ( box->Raycast( box->body->GetTransform( ), &rays[ rayIndex ] ) )
-			{
-				return cb->ReportShape( box, rayIndex, &rays[ rayIndex ] );
-			}
-
-			return true;
-		}
-
-		rpcQueryCallback *cb;
-		const rpcBroadPhase *broadPhase;
-		rpcRaycastData *rays;
-	};
-
-	SceneQueryWrapper wrapper;
-	wrapper.rays = rayCasts;
-	wrapper.broadPhase = &m_contactManager.m_broadphase;
-	wrapper.cb = cb;
-	m_contactManager.m_broadphase.m_tree.QueryBatch( &wrapper, rayCasts, count );
-	RaycastMeshesBatch( cb, rayCasts, count, ignore );
-}
 
 //--------------------------------------------------------------------------------------------------
 // Heap-owned (rpcBox::mesh points into it, so the storage must never move).
@@ -997,32 +956,100 @@ void rpcScene::RaycastMeshes( rpcQueryCallback* cb, rpcRaycastData& rayCast,
 	}
 }
 
+
 //--------------------------------------------------------------------------------------------------
-void rpcScene::RaycastMeshesBatch( rpcQueryCallback* cb, rpcRaycastData* rayCasts, i32 count,
-                                  const rpcBody* ignore ) const
+bool rpcScene::SphereContact( const rpcVec3& center, r32 radius, const rpcBody* ignore,
+                             SphereHit* out ) const
 {
+	bool found = false;
+	r32 deepest = RPC_R32_MAX;
+
+	// Meshes first (the ground), then boxes. Both report their own shape so the
+	// caller can read userData / friction without knowing which answered.
 	for ( size_t m = 0; m < m_meshes.size( ); ++m )
 	{
 		const TriMeshEntry* entry = m_meshes[ m ];
+		rpcTriMesh::Hit hit;
+		i32 material = 0;
 
-		for ( i32 r = 0; r < count; ++r )
-		{
-			i32 material = 0;
+		if ( !entry->mesh.SphereContact( center, radius, &hit, &material ) )
+			continue;
 
-			if ( !entry->mesh.Raycast( &rayCasts[ r ], &material ) )
-				continue;
+		if ( material < 0 || (size_t)material >= entry->proxies.size( ) )
+			continue;
 
-			if ( material < 0 || (size_t)material >= entry->proxies.size( ) )
-				continue;
+		rpcBox* proxy = entry->proxies[ (size_t)material ];
 
-			rpcBox* proxy = entry->proxies[ (size_t)material ];
+		if ( !proxy || proxy->body == ignore )
+			continue;
 
-			if ( !proxy || proxy->body == ignore )
-				continue;
+		if ( hit.separation >= deepest )
+			continue;
 
-			cb->ReportShape( proxy, r, &rayCasts[ r ] );
-		}
+		deepest = hit.separation;
+		found = true;
+		out->point = hit.point;
+		out->normal = hit.normal;
+		out->separation = hit.separation;
+		out->shape = proxy;
+		out->body = proxy->body;
 	}
+
+	struct SphereBoxQuery : public rpcQueryCallback
+	{
+		const rpcBody* ignore;
+		rpcVec3 center;
+		r32 radius;
+		bool found;
+		r32 deepest;
+		SphereHit* out;
+
+		bool ReportShape( rpcBox* box ) override
+		{
+			// Mesh proxies hold the map-sized bounds, not geometry.
+			if ( box->meshMaterial >= 0 )
+				return true;
+
+			if ( box->body == ignore )
+				return true;
+
+			rpcVec3 normal;
+			rpcVec3 point;
+			r32 separation;
+
+			if ( !box->SphereContact( box->body->GetTransform( ), center, radius, &normal, &point,
+			                         &separation ) )
+				return true;
+
+			if ( separation >= deepest )
+				return true;
+
+			deepest = separation;
+			found = true;
+			out->point = point;
+			out->normal = normal;
+			out->separation = separation;
+			out->shape = box;
+			out->body = box->body;
+			return true;
+		}
+	};
+
+	SphereBoxQuery boxQuery;
+	boxQuery.ignore = ignore;
+	boxQuery.center = center;
+	boxQuery.radius = radius;
+	boxQuery.found = false;
+	boxQuery.deepest = deepest;
+	boxQuery.out = out;
+
+	rpcAABB bounds;
+	bounds.min = center - rpcVec3( radius, radius, radius );
+	bounds.max = center + rpcVec3( radius, radius, radius );
+	QueryAABB( &boxQuery, bounds );
+
+	found = found || boxQuery.found;
+	return found;
 }
 
 //--------------------------------------------------------------------------------------------------

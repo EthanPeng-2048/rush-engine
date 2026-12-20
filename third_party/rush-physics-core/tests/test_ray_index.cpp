@@ -85,14 +85,8 @@ public:
         ++raycastCount;
         m_inner->Raycast(cb, ray, ignore);
     }
-    void RaycastBatch(rpcQueryCallback* cb, rpcRaycastData* rays, i32 count,
-                      const rpcBody* ignore) const override {
-        raycastBatchCount += count;
-        m_inner->RaycastBatch(cb, rays, count, ignore);
-    }
 
     mutable int raycastCount = 0;
-    mutable int raycastBatchCount = 0;
 
 private:
     rpcRayIndex* m_inner;

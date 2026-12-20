@@ -72,6 +72,7 @@ public:
 	struct Hit
 	{
 		rpcVec3 point;
+		rpcVec3 normal;   // the triangle's own normal (already flipped to +y)
 		r32 separation;
 		i32 feature;   // stable feature id for warm starting
 	};
@@ -103,6 +104,18 @@ public:
 	// returned sorted by depth (deepest first).
 	i32 BoxContacts( const rpcBox* box, i32 material, r32 sign, rpcVec3* normal,
 	                 Hit* out, i32 maxOut ) const;
+
+	// Deepest contact of a SPHERE against any material (docs/... §3.4). `separation`
+	// is the signed distance from the sphere's SURFACE to the triangle plane:
+	// `dot(n, center) - planeDistance - radius`, so negative = penetrating and
+	// |separation| is the penetration depth.
+	//
+	// Unlike a ray, a sphere whose center has dropped BELOW the triangle still
+	// reports a contact, and a deeper burial only makes it deeper — the ground
+	// contract is "under this sheet is solid", not "this sheet is a membrane".
+	// Splitting "the query found nothing" from "the body is deep inside" is
+	// exactly the mistake that let a bottomed-out car read as airborne.
+	bool SphereContact( const rpcVec3& center, r32 radius, Hit* out, i32* material ) const;
 
 private:
 	struct Triangle

@@ -8,7 +8,6 @@ add_library(rush-physics-core STATIC
     broadphase/rpcDynamicAABBTree.cpp
     broadphase/rpcDynamicSweep.cpp
     broadphase/rpcDynamicTreeRayIndex.cpp
-    broadphase/rpcRayIndex.cpp
     broadphase/rpcStaticGrid.cpp
     collision/rpcBox.cpp
     collision/rpcCollide.cpp

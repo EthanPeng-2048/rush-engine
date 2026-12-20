@@ -57,7 +57,8 @@ static_assert(offsetof(TransmissionParams, brakeForceMax) + sizeof(float) == siz
               "TransmissionParams layout moved: review ParamsDigest");
 static_assert(offsetof(DifferentialParams, deltaMax) + sizeof(float) == sizeof(DifferentialParams),
               "DifferentialParams layout moved: review ParamsDigest");
-static_assert(offsetof(SuspensionParams, rollSteerF) + sizeof(float) == sizeof(SuspensionParams),
+static_assert(offsetof(SuspensionParams, wheelProbeHalfWidth) + sizeof(float) ==
+                  sizeof(SuspensionParams),
               "SuspensionParams layout moved: review ParamsDigest");
 static_assert(offsetof(AeroKitParams, copHeight) + sizeof(float) == sizeof(AeroKitParams),
               "AeroKitParams layout moved: review ParamsDigest");
@@ -445,16 +446,6 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
                       float trackWidth, const std::array<Vec3, 4>& hardpoints, float camber[4],
                       float dt) {
     const Vec3 up = frame.up;
-    // Ray length covers the whole strut travel, bump stop included, so a
-    // bottomed-out corner still finds the road it is pushing against.
-    const float rayLen = params_.RayLength(wheelRadius);
-    const float maxLen = rayLen - wheelRadius;  // rest + full travel (miss report)
-    // All four wheel rays share direction and distance (only the hardpoint
-    // origins differ): one batch query = one broadphase traversal.
-    Vec3 origins[4];
-    for (int i = 0; i < 4; ++i) origins[i] = TransformPoint(frame.chassis, hardpoints[i]);
-    RayHit hits[4];
-    frame.world->RaycastBatch(origins, -up, rayLen, 4, chassis, hits);
 
     for (int i = 0; i < 4; ++i) {
         // Static toe (front toeF, rear toeR) rotates the wheel frame around
@@ -469,29 +460,36 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
             wheelRight = Rotate(toeQ, frame.right);
         }
 
-        const RayHit& hit = hits[i];
-
         const float k = IsFront(i) ? params_.springKf : params_.springKr;
         const float c = IsFront(i) ? params_.damperCf : params_.damperCr;
         auto& corner = st_.corner[i];
-        // `inside` means the ray origin (the hardpoint) is already inside a
-        // collider, so there is no entry point or normal to trust. That is a
-        // bottomed-out corner, not a flying one: treat it as the deepest
-        // compression at the contact below the hub, which keeps the strut
-        // pushing the body back out. Reporting it as a miss would drop all
-        // four corners at once and free-fall the car through the road.
-        const bool buried = hit.inside;
-        if (buried || (hit.hit && Dot(hit.normal, up) > 0.25f)) {
-            // Buried: the strut is at least fully compressed, but how much past
-            // that is unknown (there is no entry point). Charge it the travel
-            // limit, not the end of the bump stop — the limit force (k*travel
-            // per corner) already out-lifts any load the car can produce, and
-            // the bump-stop peak would launch a bottomed-out car into the air
-            // (4 x 29 kN on 750 kg) instead of easing it off the road.
-            const float suspLength = buried ? params_.suspensionRestLength - params_.suspensionMaxTravel
-                                            : hit.fraction * rayLen - wheelRadius;
-            const float compression = Clampf(params_.suspensionRestLength - suspLength, -0.02f,
-                                             params_.CompressionLimit());
+
+        // 探针球放在**全伸展**位置的轮心：球底就是轮底，于是它陷进地面多深
+        // 压缩量就是多少。这不是近似——静态坐姿时穿透量正好等于 mg/(4k)
+        // （实测见门禁 suspension: static compression），所以换成探针不会改变
+        // 静止时的高度。
+        const Vec3 hub = TransformPoint(frame.chassis, hardpoints[i]);
+        const Vec3 probeCenter = hub - up * params_.suspensionRestLength;
+        // 胎宽上两个采样球：压路肩/板边时轮子真正骑的是**最深**的那个接触，
+        // 单个球在轮胎边缘上只能看到一半。
+        WheelContact contact;
+        bool found = false;
+        for (int s = 0; s < 2; ++s) {
+            const float offset = params_.wheelProbeHalfWidth * (s == 0 ? 1.f : -1.f);
+            const WheelContact probe = frame.world->ProbeWheel(
+                probeCenter + wheelRight * offset, wheelRadius, chassis);
+            // 只认"从下往上顶"的面：墙、护栏的侧面不是地面（boxes 也会被探针
+            // 找到，法线是水平的）。
+            if (!probe.hit || Dot(probe.normal, up) <= 0.25f) continue;
+            if (!found || probe.depth > contact.depth) {
+                contact = probe;
+                found = true;
+            }
+        }
+
+        if (found) {
+            // 穿透量 = 压缩量，钳到机械行程（弹簧在 CompressionLimit 处到底）。
+            const float compression = Clampf(contact.depth, 0.f, params_.CompressionLimit());
             const float compressionRate =
                 (compression - corner.compression) / std::max(dt, 1e-5f);
 
@@ -506,14 +504,12 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
             const float normalForce = std::max(0.f, springForce + damperForce);
 
             corner.grounded = true;
-            corner.suspensionLength = suspLength;
+            corner.suspensionLength = params_.suspensionRestLength - compression;
             corner.compression = compression;
-            // Without a trustworthy entry point the strut reaction acts right
-            // under the hub, against the body up axis.
-            corner.contactPoint = buried ? origins[i] : hit.point;
-            corner.contactNormal = buried ? up : hit.normal;
+            corner.contactPoint = contact.point;
+            corner.contactNormal = contact.normal;
             corner.load = normalForce;
-            corner.surface = SurfaceFromTag(hit.userData);
+            corner.surface = SurfaceFromTag(contact.userData);
             corner.contactVelocity =
                 frame.world->GetVelocityAtPoint(chassis, corner.contactPoint).value_or(Vec3{});
             corner.wheelForward = wheelForward;
@@ -531,13 +527,16 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
             // the pile-up stress (the "gyro" bug). Buried is transient now
             // that overlaps heal via the velocity-neutral SolvePosition.
             // Static ground needs no reaction (invMass 0 = no-op).
-            if (hit.body != kInvalidBody && hit.body != chassis) {
-                (void)frame.world->ApplyForce(hit.body, up * -normalForce,
+            if (contact.body != kInvalidBody && contact.body != chassis) {
+                (void)frame.world->ApplyForce(contact.body, up * -normalForce,
                                               corner.contactPoint);
             }
         } else {
             corner.grounded = false;
-            corner.suspensionLength = maxLen;
+            // 全伸展：轮子悬空时它挂在行程的尽头（压缩量 0）。压缩量**保留**上一次的
+            // 值，别在这一子步把它抹成 0——下一子步重新接触时那会变成一个假的
+            // 「瞬间压缩」，被阻尼放大成一次弹跳。
+            corner.suspensionLength = params_.suspensionRestLength;
             corner.load = 0.f;
             corner.contactPoint = Vec3{};
             corner.contactNormal = Vec3{};

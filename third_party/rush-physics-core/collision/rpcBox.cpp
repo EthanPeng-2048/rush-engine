@@ -132,6 +132,65 @@ bool rpcBox::Raycast( const rpcTransform& tx, rpcRaycastData* raycast ) const
 }
 
 //--------------------------------------------------------------------------------------------------
+bool rpcBox::SphereContact( const rpcTransform& tx, const rpcVec3& center, r32 radius,
+                            rpcVec3* normal, rpcVec3* point, r32* separation ) const
+{
+	if ( meshMaterial >= 0 )
+		return false;
+
+	const rpcTransform world = WorldTransform( tx );
+	const rpcVec3 c = rpcMulT( world, center );
+
+	rpcVec3 closest;
+	for ( int i = 0; i < 3; ++i )
+		closest[ i ] = rpcClamp( -e[ i ], e[ i ], c[ i ] );
+
+	const rpcVec3 delta = c - closest;
+	const r32 dist2 = rpcDot( delta, delta );
+
+	if ( dist2 > radius * radius )
+		return false;
+
+	if ( dist2 > r32( 1.0e-12 ) )
+	{
+		const r32 dist = rpcDistance( closest, c );
+		*normal = rpcMul( world.rotation, delta / dist );
+		*point = rpcMul( world, closest );
+		*separation = dist - radius;
+		return true;
+	}
+
+	// Center inside the box: the shallowest face is the way out.
+	int axis = 0;
+	r32 shallow = e.x - rpcAbs( c.x );
+	for ( int i = 1; i < 3; ++i )
+	{
+		const r32 over = e[ i ] - rpcAbs( c[ i ] );
+		if ( over < shallow )
+		{
+			shallow = over;
+			axis = i;
+		}
+	}
+
+	rpcVec3 n( r32( 0.0 ), r32( 0.0 ), r32( 0.0 ) );
+	n[ axis ] = c[ axis ] >= r32( 0.0 ) ? r32( 1.0 ) : r32( -1.0 );
+
+	rpcVec3 face = c;
+	face[ axis ] = n[ axis ] * e[ axis ];
+
+	// The sphere's SURFACE is `radius` past the face, not zero: without the
+	// radius term a sphere that keeps sinking reports a shallower contact the
+	// deeper it goes (measured: a car under 30 kN of downforce read 0.05 m of
+	// travel instead of 0.27 and sank to the road).
+	*normal = rpcMul( world.rotation, n );
+	*point = rpcMul( world, face );
+	*separation = -( radius + shallow );
+
+	return true;
+}
+
+//--------------------------------------------------------------------------------------------------
 void rpcBox::ComputeAABB( const rpcTransform& tx, rpcAABB* aabb ) const
 {
 	rpcTransform world = WorldTransform( tx );

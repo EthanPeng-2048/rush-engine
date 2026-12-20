@@ -282,6 +282,26 @@ public:
 	i32 TriMeshTriangles( ) const;
 	i32 TriMeshNodes( ) const;
 
+	// ---- 球体探针（docs/track-surface-rework.md §3.4）-------------------------
+	// Deepest contact of a sphere against everything fixed or moving: static
+	// triangle meshes (road + out-of-track ground) and boxes (walls, other cars).
+	// A mesh hit is reported through that material's proxy box, so the surface
+	// class / friction routing is identical to the raycast result — the caller
+	// never has to know whether the geometry was a mesh or a box.
+	struct SphereHit
+	{
+		rpcVec3 point;
+		rpcVec3 normal;
+		r32 separation;      // NEGATIVE = overlapping (same convention as rpcContact)
+		const rpcBox* shape; // the box, or the mesh material's proxy box
+		const rpcBody* body;
+	};
+
+	// `ignore` skips one body (the caller's own chassis). Returns false when
+	// nothing is within `radius`.
+	bool SphereContact( const rpcVec3& center, r32 radius, const rpcBody* ignore,
+	                    SphereHit* out ) const;
+
 	// Gets and sets the global gravity vector used during integration
 	const rpcVec3 GetGravity( ) const;
 	void SetGravity( const rpcVec3& gravity );
@@ -309,13 +329,6 @@ public:
 
 	// Query the world to find any shapes intersecting a ray.
 	void RayCast( rpcQueryCallback *cb, rpcRaycastData& rayCast, const rpcBody* ignore = nullptr ) const;
-
-	// Batch form of RayCast: `count` rays (<= 32) sharing one tree traversal.
-	// The callback sees ReportShape( box, rayIndex, ray ) per hit, so closest-
-	// hit selection can be tracked per ray. Results are identical to count
-	// separate RayCast calls; only the traversal is shared.
-	void RayCastBatch( rpcQueryCallback *cb, rpcRaycastData* rayCasts, i32 count,
-	                   const rpcBody* ignore = nullptr ) const;
 
 	// Dump all rigid bodies and shapes into a log file. The log can be
 	// used as C++ code to re-create an initial scene setup. Contacts
@@ -423,8 +436,6 @@ private:
 	struct TriMeshEntry;
 	std::vector<TriMeshEntry*> m_meshes;
 	void RaycastMeshes( rpcQueryCallback* cb, rpcRaycastData& rayCast, const rpcBody* ignore ) const;
-	void RaycastMeshesBatch( rpcQueryCallback* cb, rpcRaycastData* rayCasts, i32 count,
-	                         const rpcBody* ignore ) const;
 
 	void InitRayIndexes( const rpcSceneConfig& config );
 	void ShutdownRayIndexes( );

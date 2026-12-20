@@ -82,13 +82,22 @@ struct RayHit {
     void* userData = nullptr;
     // Coulomb mu of the hit surface (from the hit body/shape). 0 when miss.
     float friction = 0.f;
-    // The ray origin started INSIDE the reported collider, so there is no
-    // trustworthy entry point or normal. Backends that can detect it set this
-    // instead of silently reporting a miss: "buried" and "airborne" are
-    // different physical states and callers must not conflate them (a car
-    // whose suspension rays start inside the road is bottomed out, not
-    // flying). hit stays false for such an entry — check `inside` first.
-    bool inside = false;
+};
+
+// ---- 轮子探针的接触 ---------------------------------------------------------
+//
+// 与 RayHit 的区别不是"多了个形状"，是语义：RayHit 描述"射线第一个打到的面"，
+// WheelContact 描述"球体陷进地面多深"。悬挂要的是后者（压缩量 = 穿透量），
+// 而射线只能靠"命中距离 - 轮半径"反推，反推的两端各带一个假设（起点在轮心、
+// 路面在正下方）。
+struct WheelContact {
+    bool hit = false;
+    BodyHandle body = kInvalidBody;
+    Vec3 point;          // 碰撞面上的接触点（球心正下方那个点）
+    Vec3 normal;         // 碰撞面法线（单位、朝外）
+    float depth = 0.f;   // 穿透深度 [m]，>= 0
+    void* userData = nullptr;   // 表面类标签（与 RayHit 同一套）
+    float friction = 0.f;
 };
 
 // ---- 静态三角网格碰撞面（docs/track-surface-rework.md §3.2 (c)）------------
@@ -220,16 +229,27 @@ public:
     virtual RayHit Raycast(const Vec3& origin, const Vec3& direction, float maxDistance,
                            BodyHandle ignore = kInvalidBody) const = 0;
 
-    // Batch raycast: `count` rays sharing one direction and maxDistance. The
-    // backend traverses its accelerators once for all rays (RPC: static grid,
-    // dynamic index and meshes each answer for every ray). Same results as
-    // `count` Raycast calls; each `out[j]` holds that ray's closest hit (miss
-    // keeps hit == false). count <= 32.
-    virtual void RaycastBatch(const Vec3* origins, const Vec3& direction, float maxDistance,
-                              int count, BodyHandle ignore, RayHit* out) const = 0;
-
     // Contacts from the most recent Step(). Used for damage part mapping.
     virtual std::vector<ContactEvent> DrainContacts() = 0;
+
+    // --- 轮子探针（docs/track-surface-rework.md §3.4 / §6 R3）---------------
+    //
+    // 一个球体与碰撞世界的最深接触。悬挂读这个，不读射线：
+    //  - 射线没有宽度，压在路肩/板边上一半悬空时有它看不到的东西；球有。
+    //  - 射线的起点落在碰撞体里时没有入口点也没有可信法线（"buried"），
+    //    球体只是"穿透更深"，同一个量继续有效——没有第二种状态要特判。
+    //  - 球心的位置只由车体位姿决定，所以它是**纯函数**：不会因为上一子步的
+    //    状态而闪烁，回滚重放逐位一致。
+    //
+    // `depth` 是穿透深度（>0）。悬挂把它当压缩量用：探针球放在**全伸展**位置，
+    // 穿透多少就是压缩多少——这也是为什么不需要再从射线长度反推行程。
+    virtual WheelContact ProbeWheel(const Vec3& center, float radius,
+                                    BodyHandle ignore = kInvalidBody) const {
+        (void)center;
+        (void)radius;
+        (void)ignore;
+        return WheelContact{};
+    }
 
     // Optional parallel island solving (RPC backend). Bit-identical numerics
     // to serial — only execution order changes. Default off: deterministic
@@ -356,8 +376,9 @@ public:
     RayHit Raycast(const Vec3& origin, const Vec3& direction, float maxDistance,
                    BodyHandle ignore = kInvalidBody) const override;
 
-    void RaycastBatch(const Vec3* origins, const Vec3& direction, float maxDistance, int count,
-                      BodyHandle ignore, RayHit* out) const override;
+    // 球体探针（悬挂读的那份接触）：静态网格 + 盒子一起比，取最深的一个。
+    WheelContact ProbeWheel(const Vec3& center, float radius,
+                            BodyHandle ignore = kInvalidBody) const override;
 
     std::vector<ContactEvent> DrainContacts() override;
 
@@ -690,15 +711,6 @@ struct SuspensionParams {
     // spring is clamped here (the strut is mechanically bottomed out).
     float CompressionLimit() const { return suspensionMaxTravel + bumpStopTravel; }
 
-    // Ray length that still sees the ground with the corner on the bump stop.
-    // Deriving it from CompressionLimit() keeps "how far the strut can travel"
-    // and "how far the ray looks" from drifting apart — a ray sized for
-    // suspensionMaxTravel alone loses the ground while the body is still above
-    // the road, which reads as airborne.
-    float RayLength(float wheelRadius) const {
-        return suspensionRestLength + CompressionLimit() + wheelRadius;
-    }
-
     // Spring force [N] for a compression [m]: main spring inside the travel
     // range, then the stiffer bump-stop spring on top of it. Continuous at
     // suspensionMaxTravel (the bump stop contributes 0 there), so the ride on
@@ -732,6 +744,10 @@ struct SuspensionParams {
 
     // Roll steer (rad/rad): steer += rollSteerF * frontRoll (default off).
     float rollSteerF = 0.f;
+
+    // 轮子探针在胎宽上的采样半宽 [m]：每个轮子放两个球（±这个偏移），
+    // 取最深的那个接触。胎宽 0.30 m → 0.15。0 = 只放一个球（回到"点探测"）。
+    float wheelProbeHalfWidth = 0.15f;
 };
 
 // Aero kit: front wing / rear wing / sidepods / floor. Owns part health and
@@ -1111,9 +1127,13 @@ private:
 };
 
 // --- Suspension (front/rear) -----------------------------------------------
-// 4 raycast springs/dampers → per-corner load + contact, anti-roll bars, and
-// the equivalent geometry (toe, per-axle camber, roll steer). Front/rear
-// params independent. Emits the simplified camber for the tire model.
+// 4 wheel probes → per-corner compression / load / contact, anti-roll bars, and
+// the equivalent geometry (toe, per-axle camber, roll steer). Front/rear params
+// independent. Emits the simplified camber for the tire model.
+//
+// 压缩量由**碰撞**给出（探针球陷进地面多深），不再由射线长度反推行程：
+// 反推要假设"起点在轮心正上方、路面恰在正下方"，而这两条在压路肩、压板边、
+// 车身已经沉进路面（buried）时全都不成立。
 class Suspension {
 public:
     struct Corner {
@@ -1128,9 +1148,9 @@ public:
     struct State { std::array<Corner, 4> corner; };
 
     void Init(const SuspensionParams& p) { params_ = p; st_ = State{}; }
-    // Per-wheel raycast. hardpoints are chassis-local attach points; front
-    // wheels get static toe (steer is applied by the orchestrator with the
-    // assistance trim). Fills camber[4] (rad) for the tire model.
+    // Per-wheel probe. hardpoints are chassis-local attach points; front wheels
+    // get static toe (steer is applied by the orchestrator with the assistance
+    // trim). Fills camber[4] (rad) for the tire model.
     void Step(const CarFrame& frame, BodyHandle chassis, float wheelRadius,
               float trackWidth, const std::array<Vec3, 4>& hardpoints,
               float camber[4], float dt);

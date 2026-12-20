@@ -275,21 +275,8 @@ public:
     const std::unordered_map<const rpcBox*, BodyHandle>* boxToBody = nullptr;
     RayHit result;
     i32 resultUid = 0x7fffffff;  // tie-break id of the current best hit
-    // Candidate "the origin started inside this collider" report. Only a
-    // candidate: a real hit further along the ray wins, because a hardpoint
-    // buried in a barrier still has the road underneath it.
-    RayHit insideCandidate;
-    bool sawInside = false;
 
-    // Final answer: the closest real hit, else the buried report, else a miss.
-    RayHit Finish() const {
-        if (result.hit) return result;
-        if (!sawInside) return result;
-        RayHit out = insideCandidate;
-        out.hit = false;
-        out.inside = true;
-        return out;
-    }
+    RayHit Finish() const { return result; }
 
     bool ReportShape(rpcBox* box) override {
         const auto it = boxToBody->find(box);
@@ -299,20 +286,9 @@ public:
         const float t = ray->toi;
         // A ray that starts inside a box reports toi=0 with an uninitialized
         // normal (rpcBox::Raycast never writes n0 when all entry t0 < 0), so
-        // those hits are untrustworthy. They are not a miss either: remember
-        // them as `inside` (see RayHit::inside) so a buried suspension
-        // hardpoint stays distinguishable from an airborne one — without ever
-        // overwriting a real hit (box order is not deterministic).
-        if (t <= 0.f) {
-            if (!sawInside && box->TestPoint(box->body->GetTransform(), ray->start)) {
-                sawInside = true;
-                insideCandidate.body = it != boxToBody->end() ? it->second : kInvalidBody;
-                insideCandidate.point = FromRpc(ray->start);
-                insideCandidate.userData = box->GetUserdata();
-                insideCandidate.friction = box->friction;
-            }
-            return true;
-        }
+        // those hits are not trustworthy. Nothing needs them any more: the
+        // wheel reads a sphere probe, which expresses "buried" as depth.
+        if (t <= 0.f) return true;
         // Closest hit, with exact distance ties broken by shape id: the answer
         // must not depend on which ray strategy (tree / grid+sweep) replied.
         const bool closer = !result.hit || t < ray->t - 1e-6f;
@@ -320,81 +296,6 @@ public:
         if (closer || tie) {
             if (closer) ray->t = t;  // prune anything farther than the best hit
             resultUid = box->uid;
-            result.hit = true;
-            result.point = FromRpc(ray->GetImpactPoint());
-            result.normal = FromRpc(ray->normal);
-            result.fraction = maxDistance > 1e-6f ? t / maxDistance : 0.f;
-            result.body = it != boxToBody->end() ? it->second : kInvalidBody;
-            result.userData = box->GetUserdata();
-            result.friction = box->friction;
-        }
-        return true;
-    }
-};
-
-// Per-ray closest-hit selection for the batch query. Each ray keeps its own
-// rpcRaycastData (the batch traversal writes per-ray toi/normal), so the
-// closest-hit prune applies to that ray alone.
-class BatchClosestHitCallback final : public rpcQueryCallback {
-public:
-    const rpcScene* scene = nullptr;
-    rpcRaycastData* rays = nullptr;
-    float maxDistance = 0.f;
-    BodyHandle ignore = kInvalidBody;
-    const std::unordered_map<const rpcBox*, BodyHandle>* boxToBody = nullptr;
-    RayHit results[32];
-    i32 resultUid[32];
-    // Per-ray "origin started inside a collider" candidates. A real hit on the
-    // same ray wins over them (see Finish()).
-    RayHit insideCandidate[32];
-    bool sawInside[32] = {};
-
-    RayHit Finish(int rayIndex) const {
-        const RayHit& result = results[rayIndex];
-        if (result.hit || !sawInside[rayIndex]) return result;
-        RayHit out = insideCandidate[rayIndex];
-        out.hit = false;
-        out.inside = true;
-        return out;
-    }
-
-    bool ReportShape(rpcBox* box) override {
-        // The batch traversal always reports with the per-ray overload.
-        (void)box;
-        return true;
-    }
-
-    bool ReportShape(rpcBox* box, int rayIndex, rpcRaycastData* ray) override {
-        const auto it = boxToBody->find(box);
-        if (it != boxToBody->end() && it->second == ignore) return true;
-
-        // `ray->toi` / `ray->normal` were just written by the scene's test.
-        const float t = ray->toi;
-        // A ray that starts inside a box reports toi=0 with an uninitialized
-        // normal (rpcBox::Raycast never writes n0 when all entry t0 < 0), so
-        // those hits are untrustworthy. They are not a miss either: remember
-        // them as `inside` (see RayHit::inside) so a buried suspension
-        // hardpoint stays distinguishable from an airborne one — without ever
-        // overwriting a real hit (box order is not deterministic).
-        if (t <= 0.f) {
-            if (!sawInside[rayIndex] &&
-                box->TestPoint(box->body->GetTransform(), ray->start)) {
-                sawInside[rayIndex] = true;
-                RayHit& cand = insideCandidate[rayIndex];
-                cand.body = it != boxToBody->end() ? it->second : kInvalidBody;
-                cand.point = FromRpc(ray->start);
-                cand.userData = box->GetUserdata();
-                cand.friction = box->friction;
-            }
-            return true;
-        }
-        RayHit& result = results[rayIndex];
-        // Closest hit per ray, ties broken by shape id (strategy-independent).
-        const bool closer = !result.hit || t < ray->t - 1e-6f;
-        const bool tie = result.hit && std::fabs(t - ray->t) <= 1e-6f && box->uid < resultUid[rayIndex];
-        if (closer || tie) {
-            if (closer) ray->t = t;  // prune anything farther than the best hit
-            resultUid[rayIndex] = box->uid;
             result.hit = true;
             result.point = FromRpc(ray->GetImpactPoint());
             result.normal = FromRpc(ray->normal);
@@ -907,23 +808,24 @@ RayHit RushPhysicsCore::Raycast(const Vec3& origin, const Vec3& direction, float
     return callback.Finish();
 }
 
-void RushPhysicsCore::RaycastBatch(const Vec3* origins, const Vec3& direction, float maxDistance,
-                                   int count, BodyHandle ignore, RayHit* out) const {
-    if (count <= 0) return;
-    assert(count <= 32);  // broadphase per-batch mask contract
-    // dir is normalized once — identical to `count` separate Raycast calls.
-    const rpcVec3 dir = ToRpc(Normalize(direction));
-    rpcRaycastData rays[32];
-    for (int j = 0; j < count; ++j) rays[j].Set(ToRpc(origins[j]), dir, maxDistance);
+WheelContact RushPhysicsCore::ProbeWheel(const Vec3& center, float radius,
+                                         BodyHandle ignore) const {
+    rpcScene::SphereHit hit;
+    const rpcBody* skip = ignore == kInvalidBody ? nullptr : impl_->bodies.Get(ignore);
+    if (!impl_->scene.SphereContact(ToRpc(center), radius, skip, &hit)) return WheelContact{};
 
-    BatchClosestHitCallback callback;
-    callback.rays = rays;
-    callback.maxDistance = maxDistance;
-    callback.ignore = ignore;
-    callback.boxToBody = &impl_->boxToBody;
-    impl_->scene.RayCastBatch(&callback, rays, count,
-                             ignore == kInvalidBody ? nullptr : impl_->bodies.Get(ignore));
-    for (int j = 0; j < count; ++j) out[j] = callback.Finish(j);
+    // Surface class + friction ride on the shape, exactly like a ray hit: for a
+    // mesh the shape is that material's proxy box, for a box it is the box.
+    const auto it = impl_->boxToBody.find(hit.shape);
+    WheelContact out;
+    out.hit = true;
+    out.body = it != impl_->boxToBody.end() ? it->second : kInvalidBody;
+    out.point = FromRpc(hit.point);
+    out.normal = FromRpc(hit.normal);
+    out.depth = -hit.separation;
+    out.userData = hit.shape ? const_cast<rpcBox*>(hit.shape)->GetUserdata() : nullptr;
+    out.friction = hit.shape ? hit.shape->friction : 0.f;
+    return out;
 }
 
 std::vector<ContactEvent> RushPhysicsCore::DrainContacts() {

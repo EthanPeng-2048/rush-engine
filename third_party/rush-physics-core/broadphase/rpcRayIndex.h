@@ -57,13 +57,6 @@ public:
 	// exact test — a vehicle querying its own four suspension rays would
 	// otherwise pay for its own shapes on every ray.
 	virtual void Raycast( rpcQueryCallback* cb, rpcRaycastData& ray, const rpcBody* ignore = nullptr ) const = 0;
-
-	// Batch form: same result as `count` separate Raycast calls. Default loops
-	// the single-ray form (out of line — see rpcRayIndex.cpp); implementations
-	// whose cost is per-visit rather than per-ray override it to amortise the
-	// walk across the batch.
-	virtual void RaycastBatch( rpcQueryCallback* cb, rpcRaycastData* rays, i32 count,
-	                          const rpcBody* ignore = nullptr ) const;
 };
 
 

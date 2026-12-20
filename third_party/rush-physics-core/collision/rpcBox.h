@@ -92,6 +92,15 @@ struct rpcBox
 
 	bool TestPoint( const rpcTransform& tx, const rpcVec3& p ) const;
 	bool Raycast( const rpcTransform& tx, rpcRaycastData* raycast ) const;
+
+	// Sphere vs OBB (docs/track-surface-rework.md §3.4). `separation` follows the
+	// rpcContact convention: NEGATIVE = overlapping, so |separation| is the
+	// penetration depth. A sphere whose center is INSIDE the box is still a
+	// contact — it escapes through the nearest face — because "buried" and
+	// "airborne" are different physical states (a wheel pressed into a kerb is
+	// not a wheel in the air).
+	bool SphereContact( const rpcTransform& tx, const rpcVec3& center, r32 radius,
+	                    rpcVec3* normal, rpcVec3* point, r32* separation ) const;
 	void ComputeAABB( const rpcTransform& tx, rpcAABB* aabb ) const;
 	void ComputeMass( rpcMassData* md ) const;
 	void Render( const rpcTransform& tx, bool awake, rpcRender* render ) const;

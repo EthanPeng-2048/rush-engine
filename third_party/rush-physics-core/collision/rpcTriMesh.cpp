@@ -416,6 +416,92 @@ bool rpcTriMesh::Raycast( rpcRaycastData* ray, i32* material ) const
 }
 
 //--------------------------------------------------------------------------------------------------
+bool rpcTriMesh::SphereContact( const rpcVec3& center, r32 radius, Hit* out, i32* material ) const
+{
+	if ( m_nodes.empty( ) )
+		return false;
+
+	// Broad phase box. The vertical margin is NOT just the radius: a sphere that
+	// sank below the sheet must still find the triangles ABOVE it, and how far
+	// it can sink before the strut (and the safety plane) give up is bounded by
+	// the suspension travel (~0.27 m) plus the bump stop. 1.5 m is two orders of
+	// magnitude past that, so this margin is not a silent cliff — anything
+	// deeper is already a geometry bug.
+	const r32 kDeepContact = r32( 1.5 );
+	rpcAABB query;
+	query.min = rpcVec3( center.x - radius, center.y - radius - kDeepContact, center.z - radius );
+	query.max = rpcVec3( center.x + radius, center.y + radius + kDeepContact, center.z + radius );
+
+	r32 deepest = RPC_R32_MAX;
+	i32 bestTri = -1;
+	rpcVec3 bestPoint;
+
+	i32 stack[ 96 ];
+	i32 sp = 0;
+	stack[ sp++ ] = 0;
+
+	while ( sp > 0 )
+	{
+		const Node& node = m_nodes[ (size_t)stack[ --sp ] ];
+
+		if ( !AabbOverlaps( node.bounds, query ) )
+			continue;
+
+		if ( node.count > 0 )
+		{
+			for ( i32 i = 0; i < node.count; ++i )
+			{
+				const i32 tri = m_order[ (size_t)( node.first + i ) ];
+				const Triangle& t = m_tris[ (size_t)tri ];
+
+				if ( !AabbOverlaps( m_triBounds[ (size_t)tri ], query ) )
+					continue;
+
+				const r32 s = rpcDot( t.n, center ) - t.d;
+
+				// Below the plane s is negative and the contact only gets deeper;
+				// above it, more than one radius away means no contact.
+				if ( s > radius )
+					continue;
+
+				const rpcVec3 onPlane = center - t.n * s;
+				const rpcVec3 closest =
+					ClosestPointOnTriangle( onPlane, t.v[ 0 ], t.v[ 1 ], t.v[ 2 ] );
+
+				if ( rpcDistance( closest, onPlane ) > kEdgeSlop )
+					continue;
+
+				if ( s < deepest )
+				{
+					deepest = s;
+					bestTri = tri;
+					bestPoint = onPlane;
+				}
+			}
+		}
+
+		else
+		{
+			stack[ sp++ ] = node.first;
+			stack[ sp++ ] = node.right;
+		}
+	}
+
+	if ( bestTri < 0 )
+		return false;
+
+	out->point = bestPoint;
+	out->normal = m_tris[ (size_t)bestTri ].n;
+	out->separation = deepest - radius;
+	out->feature = bestTri;
+
+	if ( material )
+		*material = m_tris[ (size_t)bestTri ].material;
+
+	return true;
+}
+
+//--------------------------------------------------------------------------------------------------
 i32 rpcTriMesh::BoxContacts( const rpcBox* box, i32 material, r32 sign, rpcVec3* normal,
                              Hit* out, i32 maxOut ) const
 {
@@ -577,6 +663,7 @@ i32 rpcTriMesh::BoxContacts( const rpcBox* box, i32 material, r32 sign, rpcVec3*
 		const Local& l = locals[ bestPerCorner[ i ] ];
 		Hit& h = out[ count++ ];
 		h.point = l.point;
+		h.normal = sign > r32( 0.0 ) ? l.normal : -l.normal;
 		h.separation = l.separation;
 		h.feature = l.feature;
 	}

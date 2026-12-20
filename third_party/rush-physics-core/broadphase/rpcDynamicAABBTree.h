@@ -62,8 +62,6 @@ public:
 	// invoked as TreeCallBack( leafId, rayIndex ) per hit. Visits are a
 	// superset of N separate Query calls (no per-ray endpoint pruning), so
 	// results are identical but the traversal cost is paid once.
-	template <typename T>
-	void QueryBatch( T *cb, rpcRaycastData* rayCasts, i32 count ) const;
 
 	// For testing
 	void Validate( ) const;
