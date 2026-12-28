@@ -256,7 +256,8 @@ public:
     // 再走 lit 会把反照率乘上 ambient + N·L（×1.4 左右）并盖一层加法高光，路面发白、
     // 纹理细节被面纱糊平。贴图只提供细节，不参与光照。
     virtual void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
-                          TextureHandle texture = kInvalidTexture, bool unlit = false) = 0;
+                          TextureHandle texture = kInvalidTexture, bool unlit = false,
+                          bool twoSided = false) = 0;
     // Cheap quality-option shadow: squashes the mesh onto the ground plane at
     // groundY (top-down footprint) and draws it translucent dark.
     virtual void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
@@ -309,7 +310,8 @@ public:
     MeshHandle CreateMesh(const MeshData& data) override;
     void DestroyMesh(MeshHandle handle) override;
     void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
-                  TextureHandle texture = kInvalidTexture, bool unlit = false) override;
+                  TextureHandle texture = kInvalidTexture, bool unlit = false,
+                  bool twoSided = false) override;
     void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
                         const Color& tint) override;
     TextureHandle CreateTexture(const TextureData& data) override;
@@ -389,7 +391,8 @@ public:
     MeshHandle CreateMesh(const MeshData& data) override;
     void DestroyMesh(MeshHandle handle) override;
     void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
-                  TextureHandle texture = kInvalidTexture, bool unlit = false) override;
+                  TextureHandle texture = kInvalidTexture, bool unlit = false,
+                  bool twoSided = false) override;
     void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
                         const Color& tint) override;
     TextureHandle CreateTexture(const TextureData& data) override;
@@ -444,7 +447,8 @@ public:
     MeshHandle CreateMesh(const MeshData& data) override;
     void DestroyMesh(MeshHandle handle) override;
     void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
-                  TextureHandle texture = kInvalidTexture, bool unlit = false) override;
+                  TextureHandle texture = kInvalidTexture, bool unlit = false,
+                  bool twoSided = false) override;
     void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
                         const Color& tint) override;
     TextureHandle CreateTexture(const TextureData& data) override;

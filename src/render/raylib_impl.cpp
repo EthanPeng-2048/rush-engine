@@ -328,6 +328,8 @@ struct RaylibBackend::Impl {
     float fogDensity = 0.f;
     // APEX_RENDER_STATS=1 时的帧时采样（默认完全关闭）。
     bool statsEnabled = false;
+    // APEX_NO_CULL=1 关掉背面剔除（QA 用：区分"缺面"和"绕序反了被剔除"）。
+    bool noCull = false;
     double frameStartSeconds = 0.0;
     std::vector<float> frameMs;
     // 3D 场景的提交时间单独记一份：主循环被 240 Hz 步进节拍卡住时，整帧时间
@@ -401,6 +403,9 @@ bool RaylibBackend::Init(int width, int height, const std::string& title) {
     // 不是 GPU 计数器；主循环无 vsync、无 fps 上限）。
     const char* stats = std::getenv("APEX_RENDER_STATS");
     impl_->statsEnabled = stats != nullptr && stats[0] != '\0' && stats[0] != '0';
+    // QA：关掉背面剔除。用来区分"几何缺面"和"绕序反了被剔除"——后者一关就变实。
+    const char* noCull = std::getenv("APEX_NO_CULL");
+    impl_->noCull = noCull != nullptr && noCull[0] != '\0' && noCull[0] != '0';
     return true;
 }
 
@@ -676,10 +681,22 @@ void RaylibBackend::DestroyTexture(TextureHandle handle) {
 }
 
 void RaylibBackend::DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
-                             TextureHandle texture, bool unlit) {
+                             TextureHandle texture, bool unlit, bool twoSided) {
     const auto it = impl_->models.find(handle);
     if (it == impl_->models.end()) return;
     ::Model& model = it->second;
+
+    // QA 旋钮：rlgl 在 rlglInit 里就把 GL_CULL_FACE 打开了，整个场景都用背面剔除画。
+    // 关掉它能一眼区分"几何本身缺面"和"三角形绕序反了被剔掉"——后者一关就变实，
+    // 前者不会。查绕序问题的时候先跑这个开关，别拿截图猜。
+    // twoSided：源模型里有些网格（四个车轮最典型）的节点矩阵带负行列式，三角形绕序
+    // 是反的，开着背面剔除就整块被剔掉 —— 真机症状就是"能从轮胎看进去、看见轮毂"。
+    // 引擎自己的程序化几何绕序都是对的，所以只有汽车外观走这条双面路径。
+    if (impl_->noCull || twoSided) {
+        ::rlDisableBackfaceCulling();
+    } else {
+        ::rlEnableBackfaceCulling();
+    }
 
     // Rebuild the model matrix from our transform each draw. raylib's Matrix
     // aggregate order is the matrix written row by row (translation in the

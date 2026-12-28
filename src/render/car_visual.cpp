@@ -268,7 +268,7 @@ bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance, const CarDrawI
         }
     }
     for (MeshHandle mesh : asset.body) {
-        renderer.DrawMesh(mesh, body, tint, asset.white);
+        renderer.DrawMesh(mesh, body, tint, asset.white, false, true);
     }
 
     for (int i = 0; i < kWheelCount; ++i) {
@@ -286,7 +286,7 @@ bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance, const CarDrawI
                                 asset.hub[static_cast<std::size_t>(i)].z});
         wheel.rotation = rotation;
         for (MeshHandle mesh : asset.wheels[static_cast<std::size_t>(i)]) {
-            renderer.DrawMesh(mesh, wheel, tint, asset.white);
+            renderer.DrawMesh(mesh, wheel, tint, asset.white, false, true);
         }
     }
     return true;

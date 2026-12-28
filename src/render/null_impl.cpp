@@ -66,7 +66,7 @@ TextureHandle NullBackend::CreateTexture(const TextureData& data) {
 void NullBackend::DestroyTexture(TextureHandle handle) { textures_.erase(handle); }
 
 void NullBackend::DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
-                           TextureHandle texture, bool unlit) {
+                           TextureHandle texture, bool unlit, bool twoSided) {
     if (captureDraws) draws_.push_back({handle, transform, tint, texture});
 }
 void NullBackend::DrawMeshShadow(MeshHandle, const Transform&, float, const Color&) {

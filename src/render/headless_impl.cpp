@@ -494,6 +494,7 @@ struct PVtx {
 struct DrawState {
     const OwnedTexture* tex = nullptr;
     bool lit = false;    // 带贴图才走方向光 + 高光的 lit 通路
+    bool cull = true;    // 背面剔除；汽车外观那种绕序反了的网格要关掉
     bool fog = true;     // DrawMeshShadow 在真机上用的是 raylib 默认着色器，没有雾
     HeadlessBackend::Diagnostics* stats = nullptr;
 };
@@ -641,7 +642,7 @@ void RasterTriangle(Canvas& c, const PVtx& p0, const PVtx& p1, const PVtx& p2, c
     if (std::fabs(det) < 1e-6f) return;   // 退化
     // 屏幕 y 向下，所以正面（CCW、法线朝外）的 det 是负的：det > 0 就是背面。
     // 和 rlgl 一样开背面剔除（glEnable(GL_CULL_FACE) + glCullFace(GL_BACK)）。
-    if (det > 0.f) {
+    if (st.cull && det > 0.f) {
         if (st.stats != nullptr) ++st.stats->trianglesCulled;
         return;
     }
@@ -855,7 +856,7 @@ void HeadlessBackend::DestroyMesh(MeshHandle handle) {
 }
 
 void HeadlessBackend::DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
-                               TextureHandle texture, bool unlit) {
+                               TextureHandle texture, bool unlit, bool twoSided) {
     if (impl_ == nullptr) return;
     const auto it = impl_->meshes.find(handle);
     if (it == impl_->meshes.end()) {
@@ -869,6 +870,7 @@ void HeadlessBackend::DrawMesh(MeshHandle handle, const Transform& transform, co
 
     DrawState st;
     st.stats = &impl_->stats;
+    st.cull = !twoSided;   // 与 raylib 后端同义：双面几何不做背面剔除
     const auto texIt = texture != kInvalidTexture ? impl_->textures.find(texture)
                                                   : impl_->textures.end();
     if (texIt != impl_->textures.end()) {
