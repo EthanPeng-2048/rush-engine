@@ -216,12 +216,12 @@ Vec3 OnSample(const TrackSample& s, float lateral, float dh) {
 // u0/u1 是**横向米数**（剖面自己的 lateral），v 是弧长米数；surface 非空时两者都
 // 除上贴图尺寸（一张贴图 = surface.tile 米），顶点色退成 TextureTint。
 //
-// 挂贴图的条带（沥青/草地）**必须**把光烘进顶点色：它们走的是 unlit 通路（见
-// LightBake 的说明）。不挂贴图的（护栏/路缘/标线）保持原样——它们走顶点色着色器，
-// 颜色是数据里的原值，竖直面不能吃方向光。
+// 挂贴图的条带（沥青/草地）走 unlit 通路，顶点色就是"反照率 ÷ 贴图均值"，**不烘光**
+// （理由见 LightBake 的说明）。不挂贴图的（护栏/路缘/标线）走顶点色着色器，颜色是
+// 数据里的原值——竖直面不能吃方向光。
 void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
                    const Vec3& d, const Vec3* n, const Material& mat, float d0, float d1,
-                   float u0, float u1, const SurfaceTexture* surface, const LightBake& light) {
+                   float u0, float u1, const SurfaceTexture* surface) {
     const float period = mat.altPeriod;
     const float span = d1 - d0;
     const float invTile = surface != nullptr ? 1.f / std::max(surface->tile, 1e-3f) : 1.f;
@@ -238,17 +238,10 @@ void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec
         const Vec3 quad[4] = {a + (c - a) * t0, b + (d - b) * t0, a + (c - a) * t1,
                               b + (d - b) * t1};
         const Vec3 nq[4] = {normAt(0, t0), normAt(1, t0), normAt(0, t1), normAt(1, t1)};
-        if (surface == nullptr) {
-            const Color color = MaterialColor(mat, arcMid);
-            PushQuadN(chunker, quad[0], quad[1], quad[2], quad[3], nq, color, u0 * invTile,
-                      u1 * invTile, v0 * invTile, v1 * invTile);
-            return;
-        }
-        const Color base = TextureTint(mat, *surface);
-        const Color colors[4] = {light.Apply(nq[0], base), light.Apply(nq[1], base),
-                                 light.Apply(nq[2], base), light.Apply(nq[3], base)};
-        PushQuadNColors(chunker, quad[0], quad[1], quad[2], quad[3], nq, colors, u0 * invTile,
-                        u1 * invTile, v0 * invTile, v1 * invTile);
+        const Color color = surface != nullptr ? TextureTint(mat, *surface)
+                                               : MaterialColor(mat, arcMid);
+        PushQuadN(chunker, quad[0], quad[1], quad[2], quad[3], nq, color, u0 * invTile,
+                  u1 * invTile, v0 * invTile, v1 * invTile);
     };
     if (!(period > 1e-3f) || std::fabs(span) < 1e-4f) {
         emit(0.f, 1.f, 0.5f * (d0 + d1), d0, d1);
@@ -274,8 +267,8 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     if (corridors_.empty()) return;
 
     constexpr size_t kMaxVerts = 60000;
-    // unlit = 这桶几何挂贴图后走"贴图 × 顶点色、不打光"的通路（地面/条带）。
-    // 光已经在构建期烘进顶点色（LightBake），运行时再打一次就是乘两遍。
+    // unlit = 挂贴图但**不打光**（地面/条带）：顶点色是"反照率 ÷ 贴图均值"，显示亮度
+    // 就等于 materials.csv 里的反照率，和路缘漆、标线这些贴地表面同一个量纲。
     auto upload = [&](MeshChunker& chunker, TextureHandle texture, bool unlit) {
         for (MeshData& mesh : chunker.Flush()) {
             if (mesh.positions.empty()) continue;
@@ -287,7 +280,8 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         }
     };
 
-    // 方向光。光源只有一份真源：地图的 environment.csv。
+    // 方向光，只给 props 烘（地面不烘，见 LightBake 的说明）。
+    // 光源只有一份真源：地图的 environment.csv。
     const Environment sky = map.hasEnvironment ? map.environment : DefaultEnvironment();
     LightBake light;
     light.sun = Normalize(Vec3{sky.sunDir[0], sky.sunDir[1], sky.sunDir[2]});
@@ -359,7 +353,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             lateralAt(cell.corridor, cell, static_cast<float>(cell.slice + 1) / sliceCount);
         MeshChunker& target = surfaceIndex >= 0 ? stripsTextured[surfaceIndex] : strips;
         PushStripQuad(target, cell.corner[0], cell.corner[1], cell.corner[2], cell.corner[3], n,
-                      mat, cell.d0, cell.d1, u0, u1, surface, light);
+                      mat, cell.d0, cell.d1, u0, u1, surface);
     }
 
     // 墙/护栏：要素表 → 逐**段**条带（段 k = 样品 k → k+1，闭环最后一段回到 0）。
@@ -526,8 +520,8 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                               Clampf(c.g * ground->invMean[1], 0.f, 1.f),
                               Clampf(c.b * ground->invMean[2], 0.f, 1.f), c.a};
                 }
-                // 地形是 unlit 通路，光只能烘进顶点色；地形格的几何法线都是 kUp。
-                colors[i] = light.Apply(kUp, c);
+                // 地形是 unlit 通路：顶点色就是反照率本身，不叠曝光增益（见 LightBake）。
+                colors[i] = c;
             }
         }
         for (size_t r = 0; r + 1 < rows; ++r) {
