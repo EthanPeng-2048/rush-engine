@@ -257,6 +257,8 @@ void Track::Resample(const MapData& map, float spacing) {
         c.closed = src.closed;
         c.terrainBlend = src.terrainBlend;
         c.length = total;
+        c.lapLine = total > 0.f ? std::fmod(src.lapLine, total) : 0.f;   // 作者可能写超一圈
+        if (c.lapLine < 0.f) c.lapLine += total;
         std::vector<TrackSample> outSamples;
         const size_t kMaxSamples = 200000;   // 保险：坏数据别把内存吃光
         float target = 0.f;
@@ -424,6 +426,8 @@ void Track::Resample(const MapData& map, float spacing) {
         corridors_.push_back(std::move(c));
     }
     totalLength_ = Main().length;
+    // 计时线：地图给的是米（Corridor::lapLine），Resample 已经按 length 取模收下。
+    lapLine_ = Main().lapLine;
     BuildTerrainIndex();
     ExpandWalls(map);
     ExpandMarkings(map);
@@ -1194,8 +1198,14 @@ SurfacePoint Track::SurfacePointAt(const Vec3& worldPos, int corridorId) const {
 Vec3 Track::StartPosition(int gridSlot) const {
     if (corridors_.empty() || Main().samples.empty()) return {0.f, 1.f, 0.f};
     // Stagger grid slots back along the centerline, alternating sides.
+    // 发车格贴着**计时线**往后排（不是往后扎根在走廊原点）：车必须停在线前，
+    // 否则第一圈会凭空少跑一段。线在 L−312 m 时，格子也就整体挪到那里。
     const float back = 8.f + static_cast<float>(gridSlot) * 9.f;
-    const float d = totalLength_ - back;
+    float d = lapLine_ - back;
+    if (totalLength_ > 0.f) {
+        d = std::fmod(d, totalLength_);
+        if (d < 0.f) d += totalLength_;
+    }
     const Vec3 center = PositionAt(d);
     const Vec3 fwd = ForwardAt(d);
     const Vec3 right = Normalize(Cross(kUp, fwd));
@@ -1204,11 +1214,29 @@ Vec3 Track::StartPosition(int gridSlot) const {
 }
 
 Quat Track::StartRotation() const {
-    const Vec3 fwd = ForwardAt(totalLength_ - 8.f);
+    const Vec3 fwd = ForwardAt(lapLine_ - 8.f);
     return Quat::FromAxisAngle(kUp, std::atan2(fwd.x, fwd.z));
 }
 
 float Track::TotalLength() const { return totalLength_; }
+
+float Track::LapLine() const { return lapLine_; }
+
+float Track::LapDistance(float distance) const {
+    if (totalLength_ <= 0.f) return 0.f;
+    float x = std::fmod(distance - lapLine_, totalLength_);
+    if (x < 0.f) x += totalLength_;
+    return x;
+}
+
+bool Track::CrossedLapLine(float prevDistance, float curDistance) const {
+    if (totalLength_ <= 0.f) return false;
+    // 圈内弧长从"接近整圈"跳到"接近 0"才算越线；反过来（倒车过线）不算。
+    // 半步的门槛同时挡住了"一帧跑过半圈"这种不可能事件带来的假越线。
+    const float a = LapDistance(prevDistance);
+    const float b = LapDistance(curDistance);
+    return b < a && (a - b) > totalLength_ * 0.5f;
+}
 
 Vec3 Track::PositionAt(float distance) const { return PositionAt(0, distance); }
 

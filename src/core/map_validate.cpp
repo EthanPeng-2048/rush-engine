@@ -208,6 +208,16 @@ bool ValidateMap(const MapData& map, std::string& why) {
                 return false;
             }
         }
+        // 计时线：只在闭环走廊上有"越线"语义，数值合法性（非负、有限）在这里挡。
+        // "是否落在周长之内"要重采样后才知道，由 Track::Resample 取模收下。
+        if (!(c.lapLine >= 0.f)) {
+            why = tag + ": lap_line_m 不是有限非负数";
+            return false;
+        }
+        if (!c.closed && c.lapLine != 0.f) {
+            why = tag + ": 开走廊（pit）不该声明计时线";
+            return false;
+        }
     }
 
     // ---- 墙/护栏：要素表（docs/track-v4.md §4.3）----

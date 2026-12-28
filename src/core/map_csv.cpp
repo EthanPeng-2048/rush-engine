@@ -19,7 +19,10 @@ module rush.engine.core;
 // path uses LoadMapData (.rushmap) only — this file exists so the converter can
 // share MapData.
 //
-//   centerline.csv   x, z, y[, corridor[, closed[, terrain_blend]]]
+//   centerline.csv   x, z, y[, corridor[, closed[, terrain_blend[, lap_line_m]]]]
+//                    lap_line_m 只在走廊的第一行生效（与 closed / terrain_blend
+//                    同一套约定）：计时线在该走廊弧长上的位置，见 core.cppm
+//                    Corridor::lapLine 与 docs/lap-sim-trace.md §2.4。
 //   profile.csv      corridor, u, key=value ...          （关键帧，逐参数继承）
 //   bands.csv        role, material                      （9 条，顺序即契约）
 //   walls.csv        corridor, u0, u1, side, offset, height, thickness, material
@@ -226,6 +229,13 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
                 if (f.size() >= 5 && !f[4].empty()) c.closed = std::stof(f[4]) != 0.f;
                 // 第 6 列 terrain_blend=0：这条走廊不参与地形混合（上跨桥 / 隧道）。
                 if (f.size() >= 6 && !f[5].empty()) c.terrainBlend = std::stof(f[5]) != 0.f;
+                // 第 7 列 lap_line_m：计时线弧长（米）。写的不是 0 就等于声明
+                // "u=0 不是起终点线"，越线/圈时/进度/发车格都按这个数走。
+                if (f.size() >= 7 && !f[6].empty()) c.lapLine = std::stof(f[6]);
+                if (c.lapLine < 0.f) {
+                    Fail("centerline.csv: 走廊 '" + corridorName + "' 的 lap_line_m 不能为负");
+                    return MapData{};
+                }
                 ci = static_cast<int>(map.corridors.size());
                 corridorIndex[corridorName] = ci;
                 map.corridors.push_back(std::move(c));

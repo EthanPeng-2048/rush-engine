@@ -21,7 +21,12 @@ namespace {
 // v4 模型的 blob 版本。P2 把标线从"比例点 + 两个魔法参数"换成要素表
 // （corridor / u0 / u1 / 横向范围 / 材质），字段布局变了，所以序列化升到 5：
 // 旧的 .rushmap 会被明确拒绝（重新 mapconv 一遍即可），而不是静默丢掉发车线。
-constexpr std::uint64_t kMapFormatVersion = 5;
+//
+// 6：走廊多一个 `lap_line`（计时线弧长，docs/lap-sim-trace.md §2.4）。多一个
+// key 本可以"读到就有、读不到就是 0"地兼容旧文件，但那样一张过期的上赛图会
+// **静默**把计时线放回原点、整体偏 312 m —— 正是 never-again AP-06 那类"门禁
+// 看不见"。所以照旧要求精确版本：没有 lap_line 的文件请重新 mapconv。
+constexpr std::uint64_t kMapFormatVersion = 6;
 
 std::uint64_t FloatBits(float f) {
     std::uint32_t bits = 0;
@@ -216,6 +221,7 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
             rec.set("name", c.name);
             rec.set("closed", static_cast<std::uint64_t>(c.closed ? 1 : 0));
             rec.set("blend", static_cast<std::uint64_t>(c.terrainBlend ? 1 : 0));
+            rec.set("lap_line", FloatBits(c.lapLine));
             rec.set("n", static_cast<std::uint64_t>(c.points.size()));
             rec.set("sx", BlobFromFloats(sx));
             rec.set("sy", BlobFromFloats(sy));
@@ -399,7 +405,7 @@ MapData LoadMapFromFile(const std::string& path) {
         std::fprintf(stderr,
                      "map_io: '%s' 是 format_version=%llu，本引擎只读 %llu。"
                      "v3 作者源请先跑 `mapconv --upgrade <v3_csv_dir> <v4_csv_dir>`；"
-                     "旧版 v4（format_version 4）重新跑一次 mapconv 即可\n",
+                     "旧版 v4/v5 地图重新跑一次 mapconv 即可（v5→v6 多了走廊的 lap_line）\n",
                      path.c_str(), static_cast<unsigned long long>(version),
                      static_cast<unsigned long long>(kMapFormatVersion));
         return MapData{};
@@ -473,11 +479,13 @@ MapData LoadMapFromFile(const std::string& path) {
             if (!corridors.get(std::to_string(i), rec)) break;
             Corridor c;
             (void)rec.get("name", c.name);
-            std::uint64_t closed = 1, blend = 1;
+            std::uint64_t closed = 1, blend = 1, lapLineBits = 0;
             (void)rec.get("closed", closed);
             (void)rec.get("blend", blend);
+            (void)rec.get("lap_line", lapLineBits);
             c.closed = closed != 0;
             c.terrainBlend = blend != 0;
+            c.lapLine = BitsFloat(lapLineBits);
             std::string blob;
             std::vector<float> sx, sy, sz;
             if (rec.get("sx", blob)) sx = BlobToFloats(blob);

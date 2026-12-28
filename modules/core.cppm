@@ -289,6 +289,13 @@ struct Corridor {
     std::vector<Zone> zones;
     bool closed = true;
     bool terrainBlend = true;   // false = 不参与地形混合（上跨桥/隧道）
+    // 计时线（起终点线）在本走廊弧长上的位置（米，0 ≤ lapLine < 周长）。
+    // **它与 u=0 是两件事**：u=0 只是参数原点（数值约定），计时线是赛道上的一
+    // 个物理特征。上赛的 OSM 折线起点本来就在真实计时线上，作者却把 u=0 挪到
+    // 它之后 312 m（`tools/make_shanghai_intl.py` 的 rotate_to_origin），于是
+    // "原点"与"线"分家。旧口径拿"d 越过 0"当越线，圈时/进度/发车格就整体偏
+    // 312 m（docs/lap-sim-trace.md §2）。缺省 0 = 线在原点（老地图的行为）。
+    float lapLine = 0.f;
 };
 
 // 弧长比例处的剖面参数。closed 走廊在首尾之间**循环**插值（0 与 1 是同一个

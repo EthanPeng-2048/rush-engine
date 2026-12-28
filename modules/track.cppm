@@ -54,6 +54,9 @@ struct TrackCorridor {
     bool terrainBlend = true;
     float length = 0.f;
     float spacing = 4.f;
+    // 计时线弧长（米，来自 Corridor::lapLine，已按 length 取模）。只有 corridors[0]
+    // 的值有比赛语义；Track::LapLine() 是它对外的入口。
+    float lapLine = 0.f;
 };
 
 // 剖面查询结果。inside=false 表示超出最外边界（交给地形处理）。
@@ -218,6 +221,15 @@ public:
 
     // ---- 主走廊查询面（L3 比赛逻辑）----
     float TotalLength() const;
+    // 计时线（起终点线）在主走廊弧长上的位置（米，0 ≤ LapLine() < TotalLength()）。
+    // 它来自地图（`centerline.csv` 的 lap_line_m），**不是** u=0：两者在上赛相差
+    // 312 m。越线、圈时、HUD 进度、发车格、遥测距离轴全部走下面三个函数，
+    // 谁也别再自己拿 `d` 去比 0.75L/0.25L（docs/lap-sim-trace.md §2.4）。
+    float LapLine() const;
+    // 以计时线为原点的圈内弧长（0 ≤ out < TotalLength()）。
+    float LapDistance(float distance) const;
+    // 相邻两帧是否**正向**越过计时线。倒车越线不算圈（与旧口径同等严格）。
+    bool CrossedLapLine(float prevDistance, float curDistance) const;
     Vec3 PositionAt(float distance) const;
     Vec3 ForwardAt(float distance) const;
     float CurvatureAt(float distance) const;
@@ -385,6 +397,8 @@ private:
     std::vector<float> gridX_, gridZ_, gridY_;
     float spacing_ = 4.f;
     float totalLength_ = 0.f;
+    // Resample 时按 TotalLength 归一化到 [0, L) 的计时线位置（地图给的是米）。
+    float lapLine_ = 0.f;
 };
 
 }  // namespace apex
