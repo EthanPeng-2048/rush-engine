@@ -269,13 +269,15 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     constexpr size_t kMaxVerts = 60000;
     // unlit = 挂贴图但**不打光**（地面/条带）：顶点色是"反照率 ÷ 贴图均值"，显示亮度
     // 就等于 materials.csv 里的反照率，和路缘漆、标线这些贴地表面同一个量纲。
-    auto upload = [&](MeshChunker& chunker, TextureHandle texture, bool unlit) {
+    auto upload = [&](MeshChunker& chunker, TextureHandle texture, bool unlit,
+                      bool twoSided = false) {
         for (MeshData& mesh : chunker.Flush()) {
             if (mesh.positions.empty()) continue;
             Draw draw;
             draw.mesh = renderer.CreateMesh(mesh);
             draw.texture = texture;
             draw.unlit = unlit;
+            draw.twoSided = twoSided;
             if (draw.mesh != kInvalidMesh) draws_.push_back(draw);
         }
     };
@@ -628,7 +630,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         MeshChunker meshes(kMaxVerts);
         for (const PropInstance& inst : map.props) {
             if (inst.proto != static_cast<int>(pi)) continue;
-            if (meshes.WouldOverflow(vertCount)) upload(meshes, texture, false);
+            if (meshes.WouldOverflow(vertCount)) upload(meshes, texture, false, true);
             const Quat yaw = Quat::FromAxisAngle(kUp, inst.yawDeg * kDegToRad);
             const Vec3 base{inst.position.x,
                             blendedHeight(inst.position.x, inst.position.z) + inst.position.y,
@@ -660,7 +662,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                                     first + proto.indices[k + 2]);
             }
         }
-        upload(meshes, texture, false);
+        upload(meshes, texture, false, true);   // 道具是薄壳，见 Draw::twoSided
     }
 }
 
@@ -670,7 +672,7 @@ void Track::Render(IRenderer& renderer) const {
     // 带贴图的那几桶标记为 unlit，走"贴图 × 顶点色"的通路（见 LightBake 的说明）。
     for (const Draw& d : draws_) {
         if (d.mesh != kInvalidMesh)
-            renderer.DrawMesh(d.mesh, origin, Color::White(), d.texture, d.unlit);
+            renderer.DrawMesh(d.mesh, origin, Color::White(), d.texture, d.unlit, d.twoSided);
     }
 }
 

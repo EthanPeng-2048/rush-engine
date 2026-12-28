@@ -303,6 +303,9 @@ private:
         TextureHandle texture = kInvalidTexture;
         // 挂贴图但不打光（地面/条带）：光已经烘进顶点色，运行时再算一遍就是乘两遍。
         bool unlit = false;
+        // 双面绘制。道具是薄壳（屋面/座席/幕墙各自成片，四周有自由边），单面剔除会让
+        // 侧面变成"洞"；双面之后看到的是壳的内壁，和真实观感一致。
+        bool twoSided = false;
     };
 
     void Resample(const MapData& map, float spacing);
