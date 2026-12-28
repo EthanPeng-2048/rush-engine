@@ -116,6 +116,30 @@ Color TextureTint(const Material& m, const SurfaceTexture& s) {
                  Clampf(m.color[2] * s.invMean[2], 0.f, 1.f), m.color[3]};
 }
 
+// 构建期的方向光烘焙（V4-P4）：albedo × (ambient + N·L × sun)。
+//
+// 只给**朝向丰富**的几何用（props/建筑/看台/伞盖）：它们走"顶点色 + 雾"的着色器，
+// 不烘的话同一个材质的所有朝向是同一个颜色，白色膜结构就成了一片没有形体的白块
+// （2026-12 实机截图：副看台的荷叶伞盖看着像挂在杆子上的白树）。
+//
+// **地面不烘**（条带/地形走 unlit 贴图通路，见 TextureTint）。理由是量纲：光增益在本图
+// 是 ×1.39，顶点色是 8 位存不下 >1 的值——烘进去等于被裁掉，白烘一场；而本作对水平
+// 贴地表面（路缘漆、标线、缓冲区）的既有约定就是"反照率即显示色"，不叠增益。地面跟着
+// 这个约定，路面才和它自己的路缘、标线在同一个亮度体系里。
+struct LightBake {
+    Vec3 sun{0.f, 1.f, 0.f};
+    float sunPower = 1.f;
+    float ambient[3] = {0.f, 0.f, 0.f};
+
+    Color Apply(const Vec3& normal, const Color& albedo) const {
+        const Vec3 n = LengthSq(normal) > 1e-12f ? Normalize(normal) : Vec3{0.f, 1.f, 0.f};
+        const float lambert = std::max(Dot(n, sun), 0.f) * sunPower;
+        return Color{Clampf(albedo.r * (ambient[0] + lambert), 0.f, 1.f),
+                     Clampf(albedo.g * (ambient[1] + lambert), 0.f, 1.f),
+                     Clampf(albedo.b * (ambient[2] + lambert), 0.f, 1.f), albedo.a};
+    }
+};
+
 // 四边形：a,b 沿横向，a,c 沿前进方向。
 //
 // 绕序必须让几何法线 = 传入的 normal（也就是说：路面这类水平面从**上方**看是正面）。
@@ -124,15 +148,22 @@ Color TextureTint(const Material& m, const SurfaceTexture& s) {
 // 导出 OBJ 有面、物理能开、headless 门禁全绿，只有真机上什么都看不见。
 // 同上，但四个角各带自己的法线。曲面必须走这条：法线是连续的（解析值），
 // 同一格四角本来就不一样，一格一个法线铺满四角等于把曲面画成折面（AP-08）。
-void PushQuadN(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
-               const Vec3* n, const Color& color, float u0, float u1, float v0, float v1) {
+void PushQuadNColors(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
+                     const Vec3& d, const Vec3* n, const Color* colors, float u0, float u1,
+                     float v0, float v1) {
     chunker.Reserve(4);
-    const uint32_t ia = chunker.Push(a, n[0], u0, v0, color);
-    const uint32_t ib = chunker.Push(b, n[1], u1, v0, color);
-    const uint32_t ic = chunker.Push(c, n[2], u0, v1, color);
-    const uint32_t id = chunker.Push(d, n[3], u1, v1, color);
+    const uint32_t ia = chunker.Push(a, n[0], u0, v0, colors[0]);
+    const uint32_t ib = chunker.Push(b, n[1], u1, v0, colors[1]);
+    const uint32_t ic = chunker.Push(c, n[2], u0, v1, colors[2]);
+    const uint32_t id = chunker.Push(d, n[3], u1, v1, colors[3]);
     chunker.PushTriangle(ia, ic, ib);
     chunker.PushTriangle(ib, ic, id);
+}
+
+void PushQuadN(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
+               const Vec3* n, const Color& color, float u0, float u1, float v0, float v1) {
+    const Color colors[4] = {color, color, color, color};
+    PushQuadNColors(chunker, a, b, c, d, n, colors, u0, u1, v0, v1);
 }
 
 void PushQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
@@ -146,13 +177,9 @@ void PushQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
 void PushQuadColors(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
                     const Vec3& d, const Vec3& normal, const Color& ca, const Color& cb,
                     const Color& cc, const Color& cd, float u0, float u1, float v0, float v1) {
-    chunker.Reserve(4);
-    const uint32_t ia = chunker.Push(a, normal, u0, v0, ca);
-    const uint32_t ib = chunker.Push(b, normal, u1, v0, cb);
-    const uint32_t ic = chunker.Push(c, normal, u0, v1, cc);
-    const uint32_t id = chunker.Push(d, normal, u1, v1, cd);
-    chunker.PushTriangle(ia, ic, ib);
-    chunker.PushTriangle(ib, ic, id);
+    const Vec3 n[4] = {normal, normal, normal, normal};
+    const Color colors[4] = {ca, cb, cc, cd};
+    PushQuadNColors(chunker, a, b, c, d, n, colors, u0, u1, v0, v1);
 }
 
 // 竖直面（护栏侧壁），双面绘制。
@@ -188,9 +215,13 @@ Vec3 OnSample(const TrackSample& s, float lateral, float dh) {
 //
 // u0/u1 是**横向米数**（剖面自己的 lateral），v 是弧长米数；surface 非空时两者都
 // 除上贴图尺寸（一张贴图 = surface.tile 米），顶点色退成 TextureTint。
+//
+// 挂贴图的条带（沥青/草地）**必须**把光烘进顶点色：它们走的是 unlit 通路（见
+// LightBake 的说明）。不挂贴图的（护栏/路缘/标线）保持原样——它们走顶点色着色器，
+// 颜色是数据里的原值，竖直面不能吃方向光。
 void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
                    const Vec3& d, const Vec3* n, const Material& mat, float d0, float d1,
-                   float u0, float u1, const SurfaceTexture* surface) {
+                   float u0, float u1, const SurfaceTexture* surface, const LightBake& light) {
     const float period = mat.altPeriod;
     const float span = d1 - d0;
     const float invTile = surface != nullptr ? 1.f / std::max(surface->tile, 1e-3f) : 1.f;
@@ -207,10 +238,17 @@ void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec
         const Vec3 quad[4] = {a + (c - a) * t0, b + (d - b) * t0, a + (c - a) * t1,
                               b + (d - b) * t1};
         const Vec3 nq[4] = {normAt(0, t0), normAt(1, t0), normAt(0, t1), normAt(1, t1)};
-        const Color color =
-            surface != nullptr ? TextureTint(mat, *surface) : MaterialColor(mat, arcMid);
-        PushQuadN(chunker, quad[0], quad[1], quad[2], quad[3], nq, color, u0 * invTile,
-                  u1 * invTile, v0 * invTile, v1 * invTile);
+        if (surface == nullptr) {
+            const Color color = MaterialColor(mat, arcMid);
+            PushQuadN(chunker, quad[0], quad[1], quad[2], quad[3], nq, color, u0 * invTile,
+                      u1 * invTile, v0 * invTile, v1 * invTile);
+            return;
+        }
+        const Color base = TextureTint(mat, *surface);
+        const Color colors[4] = {light.Apply(nq[0], base), light.Apply(nq[1], base),
+                                 light.Apply(nq[2], base), light.Apply(nq[3], base)};
+        PushQuadNColors(chunker, quad[0], quad[1], quad[2], quad[3], nq, colors, u0 * invTile,
+                        u1 * invTile, v0 * invTile, v1 * invTile);
     };
     if (!(period > 1e-3f) || std::fabs(span) < 1e-4f) {
         emit(0.f, 1.f, 0.5f * (d0 + d1), d0, d1);
@@ -236,15 +274,25 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     if (corridors_.empty()) return;
 
     constexpr size_t kMaxVerts = 60000;
-    auto upload = [&](MeshChunker& chunker, TextureHandle texture) {
+    // unlit = 这桶几何挂贴图后走"贴图 × 顶点色、不打光"的通路（地面/条带）。
+    // 光已经在构建期烘进顶点色（LightBake），运行时再打一次就是乘两遍。
+    auto upload = [&](MeshChunker& chunker, TextureHandle texture, bool unlit) {
         for (MeshData& mesh : chunker.Flush()) {
             if (mesh.positions.empty()) continue;
             Draw draw;
             draw.mesh = renderer.CreateMesh(mesh);
             draw.texture = texture;
+            draw.unlit = unlit;
             if (draw.mesh != kInvalidMesh) draws_.push_back(draw);
         }
     };
+
+    // 方向光。光源只有一份真源：地图的 environment.csv。
+    const Environment sky = map.hasEnvironment ? map.environment : DefaultEnvironment();
+    LightBake light;
+    light.sun = Normalize(Vec3{sky.sunDir[0], sky.sunDir[1], sky.sunDir[2]});
+    light.sunPower = std::max(sky.sunIntensity, 0.f);
+    for (int c = 0; c < 3; ++c) light.ambient[c] = sky.ambient[c];
 
     // 地形高度：走廊剖面底下的薄壳 + 向外过渡到作者地形。算法在 Track 里
     // （TerrainHeightAt），门禁读同一份，否则"地形压在路面上"只能在真机上看见。
@@ -311,7 +359,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             lateralAt(cell.corridor, cell, static_cast<float>(cell.slice + 1) / sliceCount);
         MeshChunker& target = surfaceIndex >= 0 ? stripsTextured[surfaceIndex] : strips;
         PushStripQuad(target, cell.corner[0], cell.corner[1], cell.corner[2], cell.corner[3], n,
-                      mat, cell.d0, cell.d1, u0, u1, surface);
+                      mat, cell.d0, cell.d1, u0, u1, surface, light);
     }
 
     // 墙/护栏：要素表 → 逐**段**条带（段 k = 样品 k → k+1，闭环最后一段回到 0）。
@@ -360,11 +408,11 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             PushQuad(barriers, ta, tb, tc, td, kUp, color, 0.f, 1.f, 0.f, 1.f);
         }
     }
-    upload(strips, kInvalidTexture);
+    upload(strips, kInvalidTexture, false);
     for (size_t i = 0; i < kSurfaceMapCount; ++i) {
-        upload(stripsTextured[i], surfaces[i].handle);
+        upload(stripsTextured[i], surfaces[i].handle, true);
     }
-    upload(barriers, kInvalidTexture);
+    upload(barriers, kInvalidTexture, false);
 
     // ---------------- 标线（要素表，V4-P2） ----------------
     // 高度读同一个 BandsAt：倾角/路拱下标线贴在它所在的那块表面上。v3 是沿
@@ -430,7 +478,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                 }
             }
         }
-        upload(markings, kInvalidTexture);
+        upload(markings, kInvalidTexture, false);
     }
 
     // ---------------- 地形（表面函数的外延，V4-P2） ----------------
@@ -478,7 +526,8 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                               Clampf(c.g * ground->invMean[1], 0.f, 1.f),
                               Clampf(c.b * ground->invMean[2], 0.f, 1.f), c.a};
                 }
-                colors[i] = c;
+                // 地形是 unlit 通路，光只能烘进顶点色；地形格的几何法线都是 kUp。
+                colors[i] = light.Apply(kUp, c);
             }
         }
         for (size_t r = 0; r + 1 < rows; ++r) {
@@ -496,24 +545,16 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                                v00.z * groundInvTile, v10.z * groundInvTile);
             }
         }
-        upload(terrain, ground != nullptr ? ground->handle : kInvalidTexture);
+        upload(terrain, ground != nullptr ? ground->handle : kInvalidTexture, true);
     }
 
     // ---------------- props ----------------
-    // 方向光烘焙。props 走的是"顶点色 + 雾"的着色器（不打光，见 render/raylib_impl.cpp
-    // 的 kColorFrag）——路面必须这样（颜色是烘好的），但建筑/看台/伞盖也走这条路时，
-    // 同一个材质的所有朝向是同一个颜色：看台的白色膜结构就成了一片**没有形体的白块**
-    // （2026-12 实机截图：副看台的荷叶伞盖看着像挂在杆子上的白树）。顶点色本来就是
-    // 逐顶点的（AP-08），所以在构建期把 N·L 乘进去：运行时零成本，明暗由几何自带。
-    const Environment sky = map.hasEnvironment ? map.environment : DefaultEnvironment();
-    const Vec3 sun = Normalize(Vec3{sky.sunDir[0], sky.sunDir[1], sky.sunDir[2]});
-    const float sunPower = std::max(sky.sunIntensity, 0.f);
+    // props 走的是"顶点色 + 雾"的着色器（不打光，见 render/raylib_impl.cpp 的 kColorFrag）
+    // ——建筑/看台/伞盖也走这条路时，同一个材质的所有朝向是同一个颜色：看台的白色膜结构
+    // 就成了一片**没有形体的白块**（2026-12 实机截图：副看台的荷叶伞盖看着像挂在杆子上
+    // 的白树）。顶点色本来就是逐顶点的（AP-08），所以照样把 N·L 烘进去（LightBake）。
     const auto shade = [&](const Vec3& normal, const Color& albedo) {
-        const Vec3 n = LengthSq(normal) > 1e-12f ? Normalize(normal) : kUp;
-        const float lambert = std::max(Dot(n, sun), 0.f) * sunPower;
-        return Color{Clampf(albedo.r * (sky.ambient[0] + lambert), 0.f, 1.f),
-                     Clampf(albedo.g * (sky.ambient[1] + lambert), 0.f, 1.f),
-                     Clampf(albedo.b * (sky.ambient[2] + lambert), 0.f, 1.f), albedo.a};
+        return light.Apply(normal, albedo);
     };
 
     for (size_t pi = 0; pi < map.propProtos.size(); ++pi) {
@@ -530,7 +571,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                                 blendedHeight(inst.position.x, inst.position.z) + inst.position.y,
                                 inst.position.z};
                 const float scale = inst.scale;
-                if (trees.WouldOverflow(64)) upload(trees, kInvalidTexture);
+                if (trees.WouldOverflow(64)) upload(trees, kInvalidTexture, false);
 
                 const float tw = 0.16f * scale, th = 2.3f * scale;
                 // 环形顶点从上往下看必须逆时针：顺时针的话 Cross(b-a, up) 指向柱心，
@@ -570,7 +611,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                     trees.PushTriangle(high[k], high[k1], apex);
                 }
             }
-            upload(trees, kInvalidTexture);
+            upload(trees, kInvalidTexture, false);
             continue;
         }
 
@@ -593,7 +634,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         MeshChunker meshes(kMaxVerts);
         for (const PropInstance& inst : map.props) {
             if (inst.proto != static_cast<int>(pi)) continue;
-            if (meshes.WouldOverflow(vertCount)) upload(meshes, texture);
+            if (meshes.WouldOverflow(vertCount)) upload(meshes, texture, false);
             const Quat yaw = Quat::FromAxisAngle(kUp, inst.yawDeg * kDegToRad);
             const Vec3 base{inst.position.x,
                             blendedHeight(inst.position.x, inst.position.z) + inst.position.y,
@@ -625,19 +666,17 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                                     first + proto.indices[k + 2]);
             }
         }
-        upload(meshes, texture);
+        upload(meshes, texture, false);
     }
 }
 
 void Track::Render(IRenderer& renderer) const {
     const Transform origin{};
-    // 颜色烘在顶点里，所以统一用白色着色；带贴图的原型把贴图一起传下去。
-    // 注意：地面顶点色目前是"材质色 ÷ 贴图均值"（按会走 lit 通路预先补偿的），
-    // 所以这里**不能**传 unlit——否则会双重压暗。要真正走 unlit，必须同时把
-    // 顶点色改回"材质色"，两处必须一起改，见 v3 发行说明的已知问题。
+    // 颜色烘在顶点里（材质色 × 贴图均值补偿 × 方向光），所以统一用白色着色；
+    // 带贴图的那几桶标记为 unlit，走"贴图 × 顶点色"的通路（见 LightBake 的说明）。
     for (const Draw& d : draws_) {
         if (d.mesh != kInvalidMesh)
-            renderer.DrawMesh(d.mesh, origin, Color::White(), d.texture);
+            renderer.DrawMesh(d.mesh, origin, Color::White(), d.texture, d.unlit);
     }
 }
 

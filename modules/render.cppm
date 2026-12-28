@@ -251,9 +251,10 @@ public:
     // Draw a mesh. When `texture` is set, the mesh's albedo is sampled from it
     // and a lit material is applied (diffuse + specular); when it is
     // kInvalidTexture the mesh falls back to the unlit vertex-color path.
-    // unlit：带贴图但不打光。地面（沥青/草地/路肩）的顶点色是烘好的平均反照率、
-    // 贴图只提供细节；走 lit 会被 ambient + N·L 提亮（×1.1~1.6）再盖一层加法高光，
-    // 结果就是路面发白、细节被面纱糊平。
+    // unlit：带贴图但不打光。地面（沥青/草地）的顶点色是"材质色 ÷ 贴图均值 × 方向光"
+    // ——反照率来自 materials.csv，天气来自 environment.csv，都在构建期烘好了；运行时
+    // 再走 lit 会把反照率乘上 ambient + N·L（×1.4 左右）并盖一层加法高光，路面发白、
+    // 纹理细节被面纱糊平。贴图只提供细节，不参与光照。
     virtual void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
                           TextureHandle texture = kInvalidTexture, bool unlit = false) = 0;
     // Cheap quality-option shadow: squashes the mesh onto the ground plane at

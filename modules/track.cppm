@@ -301,6 +301,8 @@ private:
     struct Draw {
         MeshHandle mesh = kInvalidMesh;
         TextureHandle texture = kInvalidTexture;
+        // 挂贴图但不打光（地面/条带）：光已经烘进顶点色，运行时再算一遍就是乘两遍。
+        bool unlit = false;
     };
 
     void Resample(const MapData& map, float spacing);

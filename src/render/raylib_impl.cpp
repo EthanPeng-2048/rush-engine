@@ -203,8 +203,9 @@ void main() {
 )GLSL";
 #endif
 
-// 第三条通路：**带贴图但不打光**。地面（沥青/草地）的顶点色是烘好的平均反照率，
-// 贴图只提供细节；如果走 lit 通路，反照率会被乘上 ambient + N·L（×1.5 左右）再加一层
+// 第三条通路：**带贴图但不打光**。地面（沥青/草地）的顶点色是"材质色 ÷ 贴图均值
+// × 方向光"——反照率与光照都在构建期烘好了（track/geometry.cpp 的 LightBake），贴图
+// 只提供细节。如果走 lit 通路，反照率会被乘上 ambient + N·L（本图 ×1.4）再加一层
 // 加法高光，结果是路面整体发白、细节被面纱糊平——这正是之前"沥青变淡变平"的原因。
 // 复用 kLitVert（它已经输出 fragTexCoord / fragColor / fragPos），只换片元。
 #if defined(PLATFORM_WEB)
@@ -523,6 +524,11 @@ void RaylibBackend::BeginScene() {
     ::BeginShaderMode(impl_->colorShader);
     pushCommon(impl_->colorShader, impl_->colorViewPosLoc);
     ::EndShaderMode();
+    // 地面那条 unlit 贴图通路也吃雾（viewPos/fogColor/fogDensity），否则远处的地面
+    // 不跟着雾走，天与地接缝处会露出一条硬边。
+    ::BeginShaderMode(impl_->texUnlitShader);
+    pushCommon(impl_->texUnlitShader, impl_->texUnlitViewPosLoc);
+    ::EndShaderMode();
 }
 
 void RaylibBackend::EndScene() {
@@ -693,10 +699,14 @@ void RaylibBackend::DrawMesh(MeshHandle handle, const Transform& transform, cons
     bool switched = false;
     if (texture != kInvalidTexture) {
         const auto tit = impl_->textures.find(texture);
-        if (tit != impl_->textures.end() && impl_->litShader.id != 0) {
-            model.materials[0].shader = impl_->litShader;
-            model.materials[0].maps[MATERIAL_MAP_ALBEDO].texture = tit->second;
-            switched = true;
+        if (tit != impl_->textures.end()) {
+            // 地面走 unlit（贴图 × 顶点色），方向和太阳已经烘在顶点色里了。
+            ::Shader& shader = unlit ? impl_->texUnlitShader : impl_->litShader;
+            if (shader.id != 0) {
+                model.materials[0].shader = shader;
+                model.materials[0].maps[MATERIAL_MAP_ALBEDO].texture = tit->second;
+                switched = true;
+            }
         }
     } else if (impl_->colorShader.id != 0) {
         // 顶点色路径：只加雾，不打光（路面颜色是烘好的，打光会改变观感）。

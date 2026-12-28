@@ -873,7 +873,9 @@ void HeadlessBackend::DrawMesh(MeshHandle handle, const Transform& transform, co
                                                   : impl_->textures.end();
     if (texIt != impl_->textures.end()) {
         st.tex = &texIt->second;
-        st.lit = true;   // 带贴图 → lit 通路（raylib_impl.cpp 的 kLitFrag）
+        // 带贴图默认走 lit（raylib_impl.cpp 的 kLitFrag）；unlit 是"贴图 × 顶点色"，
+        // 地面用——它的光和太阳已经烘进顶点色了。
+        st.lit = !unlit;
     }
     DrawMeshInternal(impl_->canvas, it->second, model, tint, st);
     ++impl_->stats.meshesDrawn;
