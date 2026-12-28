@@ -23,6 +23,19 @@ set(RUSH_ENGINE_RAYLIB_TARGET "" CACHE STRING "Externally provided raylib target
 #   import rush.engine.render;    IRenderer + raylib/null backends
 #   import rush.engine.track;     TrackModel + 剖面求值 + 网格/碰撞构建器
 add_library(rush-engine STATIC
+    src/audio/audio_engine.cpp
+    src/audio/audio_tables.cpp
+    src/audio/dsp.cpp
+    src/audio/engine_voice.cpp
+    src/audio/turbo_voice.cpp
+    src/audio/ers_voice.cpp
+    src/audio/tyre_voice.cpp
+    src/audio/wind_voice.cpp
+    src/audio/gearbox_voice.cpp
+    src/audio/event_voice.cpp
+    src/audio/neighbor_voice.cpp
+    src/audio/limiter.cpp
+    src/audio/reverb.cpp
     src/core/config_impl.cpp
     src/core/map_io.cpp
     src/core/map_csv.cpp
@@ -53,6 +66,7 @@ target_sources(rush-engine PUBLIC
     FILE_SET CXX_MODULES
     FILES
         modules/core.cppm
+        modules/audio.cppm
         modules/physics.cppm
         modules/render.cppm
         modules/input.cppm
