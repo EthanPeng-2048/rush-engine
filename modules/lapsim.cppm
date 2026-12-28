@@ -83,6 +83,12 @@ struct LapSimCorner {
 struct LapSimSegment {
     float distance = 0.f;      // m
     float speed = 0.f;         // m/s
+    // 下面四个是这一点的**状态**，不是另一套物理：拿来做 --lap-sim-trace 导出，
+    // 让"我们的剖面"和真实遥测能逐点对齐（docs/lap-sim-trace.md）。
+    bool lowDrag = false;      // 低阻位（X 模式 / DRS）在这段是否启用
+    bool deploy = false;       // MGU-K 在这段是否部署
+    float availAccel = 0.f;    // m/s^2，引擎全力时的可用纵向加速度（减完阻力）
+    float thrust = 0.f;        // N，可用推力（减阻力之前）
 };
 
 struct LapSimResult {

@@ -47,6 +47,27 @@ AeroCoeffs AeroAt(const CarSpec& spec, bool lowDrag) {
                       spec.cdaCorner * spec.cdaStraightRatio};
 }
 
+// 该点的**可用**纵向加速度：推力取 功率/驱动轴抓地/摩擦椭圆 三者最小值，再减
+// 气动阻力与滚阻。前向传播和 trace 导出共用这一个表达式 —— 否则导出的"油门"会
+// 和真正决定剖面的那条公式各说各话（AP-01：同一个物理量只写一遍）。
+struct ForwardAx {
+    float a = 0.f;         // m/s^2，可用纵向加速度（引擎全力时）
+    float thrustN = 0.f;   // N，推力（减阻力之前）
+};
+ForwardAx ForwardAxAt(const CarSpec& spec, float v, float kappa, AeroCoeffs aero, bool boost) {
+    const float powerW = (spec.icePowerKw + (boost ? spec.ersDeployKw : 0.f)) * 1000.f;
+    const float q = 0.5f * kAirDensity * v * v;
+    const float normal = spec.mass * kGravity + q * aero.cla;
+    const float mu = MuAt(spec, normal);
+    const float fMax = mu * normal;
+    const float fLat = spec.mass * v * v * kappa;
+    const float ellipse = fLat < fMax ? std::sqrt(fMax * fMax - fLat * fLat) : 0.f;
+    const float traction = mu * spec.muLonRatio * normal * spec.driveShare;
+    const float thrust = std::min(std::min(powerW / std::max(v, 1.f), traction), ellipse);
+    const float drag = q * aero.cda + spec.rollingResistance * spec.mass * kGravity;
+    return ForwardAx{(thrust - drag) / spec.mass, thrust};
+}
+
 // 弯道极限：m*v^2*k = mu(N)*N，N = m*g + q*ClA。左边随 v 增、右边也随 v 增
 // （下压力），所以解可能不存在（下压力把侧向"变成免费"）——此时返回上限。
 // 单调性：f(v) = m v^2 k - mu(N) N，在 k 足够大时 f 单调增 → 二分收敛。
@@ -379,7 +400,6 @@ LapSimResult SimulateLap(const Track& track, const CarSpec& spec, float step,
     std::vector<float> speed(static_cast<size_t>(n), kSpeedCapMS);
     std::vector<char> lowDrag;
     std::vector<char> deploy(static_cast<size_t>(n), 1);   // 第 1 轮按"电够用"算
-    const float iceW = spec.icePowerKw * 1000.f;
     const float ersW = spec.ersDeployKw * 1000.f;
     const float brakeCapN = spec.brakeDecelCapG * kGravity * spec.mass;
     float recoverJ = 0.f;
@@ -402,20 +422,10 @@ LapSimResult SimulateLap(const Track& track, const CarSpec& spec, float step,
             for (int i = 0; i < n; ++i) {
                 const int j = (i + 1) % n;
                 const bool low = !lowDrag.empty() && lowDrag[static_cast<size_t>(i)] != 0;
-                const AeroCoeffs aero = AeroAt(spec, low);
                 const float v = speed[static_cast<size_t>(i)];
-                const float powerW = iceW + (deploy[static_cast<size_t>(i)] ? ersW : 0.f);
-                const float q = 0.5f * kAirDensity * v * v;
-                const float normal = spec.mass * kGravity + q * aero.cla;
-                const float mu = MuAt(spec, normal);
-                const float fMax = mu * normal;
-                const float fLat = spec.mass * v * v * k[static_cast<size_t>(i)];
-                const float ellipse = fLat < fMax ? std::sqrt(fMax * fMax - fLat * fLat) : 0.f;
-                const float traction = mu * spec.muLonRatio * normal * spec.driveShare;
-                const float thrust =
-                    std::min(std::min(powerW / std::max(v, 1.f), traction), ellipse);
-                const float drag = q * aero.cda + spec.rollingResistance * spec.mass * kGravity;
-                const float a = (thrust - drag) / spec.mass;
+                const bool boost = deploy[static_cast<size_t>(i)] != 0;
+                const float a =
+                    ForwardAxAt(spec, v, k[static_cast<size_t>(i)], AeroAt(spec, low), boost).a;
                 const float allow =
                     std::min(std::sqrt(std::max(0.f, v * v + 2.f * a * step)), cap[static_cast<size_t>(j)]);
                 if (allow < speed[static_cast<size_t>(j)] - 1e-9f) {
@@ -532,9 +542,13 @@ LapSimResult SimulateLap(const Track& track, const CarSpec& spec, float step,
         lap += step / v;
         if (speed[static_cast<size_t>(i)] > speed[static_cast<size_t>(topIdx)]) topIdx = i;
         if (speed[static_cast<size_t>(i)] < speed[static_cast<size_t>(minIdx)]) minIdx = i;
-        r.profile.push_back(LapSimSegment{static_cast<float>(i) * step,
-                                          speed[static_cast<size_t>(i)]});
         const bool low = !lowDrag.empty() && lowDrag[static_cast<size_t>(i)] != 0;
+        const bool boost = deploy[static_cast<size_t>(i)] != 0;
+        const float vRaw = speed[static_cast<size_t>(i)];
+        const ForwardAx fwd =
+            ForwardAxAt(spec, vRaw, k[static_cast<size_t>(i)], AeroAt(spec, low), boost);
+        r.profile.push_back(LapSimSegment{static_cast<float>(i) * step, vRaw, low, boost,
+                                          fwd.a, fwd.thrustN});
         if (low) ++r.straightModeSamples;
         // 电侧能量账：只在真的开了部署的样品上计（部署点位由上面那轮 ERS 分配定）。
         if (!deploy.empty() && deploy[static_cast<size_t>(i)] != 0) {
