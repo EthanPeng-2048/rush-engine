@@ -3,6 +3,10 @@ module;
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
 #include <vector>
 
 module rush.engine.track;
@@ -29,6 +33,87 @@ Color MaterialColor(const Material& m, float arcLength) {
         if (std::fmod(std::fabs(phase), 2.f) >= 1.f) src = m.altColor;
     }
     return Color{src[0], src[1], src[2], src[3]};
+}
+
+// ---------------- 表面贴图（沥青 / 草地，V4-P6）----------------
+// v4 的 .rushmap 里**没有**"材质 → 贴图"的槽位（materials.csv 只有颜色），所以
+// 这张表是当前唯一的贴图来源声明。等 materials.csv 长出一列 `texture=` 时，这张表
+// 连同 LoadSurfaceTexture 的文件名一起删掉（UV 是按米铺的，尺寸也得一起进表）。
+struct SurfaceMap {
+    const char* materialId;
+    const char* file;
+    float tileMeters;   // 一张贴图铺多少米（UV 按米算，跨格子才连续）
+};
+constexpr SurfaceMap kSurfaceMaps[] = {
+    {"asphalt", "assets/import/textures/asphalt_pit_lane_diff_1k.jpg", 6.f},
+    {"grass", "assets/import/textures/leafy_grass_diff_1k.jpg", 6.f},
+};
+constexpr size_t kSurfaceMapCount = sizeof(kSurfaceMaps) / sizeof(kSurfaceMaps[0]);
+
+// 一张可平铺的漫反射贴图 + 它的平均色。
+//
+// 材质色（materials.csv）已经烘在顶点里，贴图在着色器里又**乘一次**顶点色
+// （render 的 lit 着色器：texture × vertexColor × tint）。直接挂上去 = albedo 乘两遍，
+// 路面会暗两次（0.23 × 0.23）。规矩定成"材质色 = 这一层表面的平均反照率，贴图只提供
+// 细节"：顶点色取 材质色 ÷ 贴图平均色，于是平均亮度回到材质色，细节由贴图带。
+struct SurfaceTexture {
+    TextureHandle handle = kInvalidTexture;
+    float invMean[3] = {1.f, 1.f, 1.f};
+    float tile = 6.f;
+};
+
+bool ReadFileBytes(const std::string& path, std::vector<uint8_t>& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size <= 0) return false;
+    in.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(size));
+    in.read(reinterpret_cast<char*>(out.data()), size);
+    return static_cast<bool>(in);
+}
+
+SurfaceTexture LoadSurfaceTexture(IRenderer& renderer, const SurfaceMap& spec) {
+    SurfaceTexture out;
+    out.tile = spec.tileMeters;
+    const std::string path = DataPath(spec.file);
+    std::vector<uint8_t> bytes;
+    // 缺文件/坏数据都**说出来**（AP-10：不许静默失效），然后退回顶点色。
+    if (!ReadFileBytes(path, bytes)) {
+        std::fprintf(stderr, "track: 贴图读不到 %s（材质 %s 退回顶点色）\n", path.c_str(),
+                     spec.materialId);
+        return out;
+    }
+    const TextureData decoded = DecodeTexture(bytes);
+    if (!decoded.pixels || decoded.width <= 0 || decoded.height <= 0) {
+        std::fprintf(stderr, "track: 贴图解不开 %s（材质 %s 退回顶点色）\n", path.c_str(),
+                     spec.materialId);
+        return out;
+    }
+    const size_t count = static_cast<size_t>(decoded.width) * static_cast<size_t>(decoded.height);
+    double sum[3] = {0.0, 0.0, 0.0};
+    for (size_t i = 0; i < count; ++i) {
+        for (int c = 0; c < 3; ++c) sum[c] += decoded.pixels[i * 4 + static_cast<size_t>(c)];
+    }
+    for (int c = 0; c < 3; ++c) {
+        const double mean = count > 0 ? sum[c] / (255.0 * static_cast<double>(count)) : 1.0;
+        out.invMean[c] = static_cast<float>(1.0 / std::max(mean, 1e-3));
+    }
+    out.handle = renderer.CreateTexture(decoded);
+    FreeTexturePixels(decoded.pixels);
+    if (out.handle == kInvalidTexture) {
+        std::fprintf(stderr, "track: 贴图上传失败 %s（材质 %s 退回顶点色）\n", path.c_str(),
+                     spec.materialId);
+    }
+    return out;
+}
+
+// 顶点色 = 材质色 ÷ 贴图平均色（见 SurfaceTexture 的注释）。
+Color TextureTint(const Material& m, const SurfaceTexture& s) {
+    return Color{Clampf(m.color[0] * s.invMean[0], 0.f, 1.f),
+                 Clampf(m.color[1] * s.invMean[1], 0.f, 1.f),
+                 Clampf(m.color[2] * s.invMean[2], 0.f, 1.f), m.color[3]};
 }
 
 // 四边形：a,b 沿横向，a,c 沿前进方向。
@@ -100,11 +185,15 @@ Vec3 OnSample(const TrackSample& s, float lateral, float dh) {
 // 沿弧长把一格按材质的交替周期切开。颜色是烘在顶点上的，不切的话一格一色、
 // 条纹周期就跟着采样间距跑：直道上 4 m 一格几乎看不出变化，急弯里 1.5 m 一格
 // 变飞快 —— 真机上看就是"路肩条纹越靠弯里越密"。切开后周期只由 altPeriod 决定。
+//
+// u0/u1 是**横向米数**（剖面自己的 lateral），v 是弧长米数；surface 非空时两者都
+// 除上贴图尺寸（一张贴图 = surface.tile 米），顶点色退成 TextureTint。
 void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
                    const Vec3& d, const Vec3* n, const Material& mat, float d0, float d1,
-                   float u0, float u1) {
+                   float u0, float u1, const SurfaceTexture* surface) {
     const float period = mat.altPeriod;
     const float span = d1 - d0;
+    const float invTile = surface != nullptr ? 1.f / std::max(surface->tile, 1e-3f) : 1.f;
     // 法线沿 u 线性插值（a→c 是一条边，b→d 是另一条）。四角法线相同时原样返回，
     // 所以只是把"一格一个法线"换成"四角各一个"，输出逐位不变。
     auto normAt = [&](int side, float t) {
@@ -118,8 +207,10 @@ void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec
         const Vec3 quad[4] = {a + (c - a) * t0, b + (d - b) * t0, a + (c - a) * t1,
                               b + (d - b) * t1};
         const Vec3 nq[4] = {normAt(0, t0), normAt(1, t0), normAt(0, t1), normAt(1, t1)};
-        PushQuadN(chunker, quad[0], quad[1], quad[2], quad[3], nq, MaterialColor(mat, arcMid), u0,
-                  u1, v0, v1);
+        const Color color =
+            surface != nullptr ? TextureTint(mat, *surface) : MaterialColor(mat, arcMid);
+        PushQuadN(chunker, quad[0], quad[1], quad[2], quad[3], nq, color, u0 * invTile,
+                  u1 * invTile, v0 * invTile, v1 * invTile);
     };
     if (!(period > 1e-3f) || std::fabs(span) < 1e-4f) {
         emit(0.f, 1.f, 0.5f * (d0 + d1), d0, d1);
@@ -160,12 +251,47 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     const bool hasGrid = map.gridX.size() >= 2 && map.gridZ.size() >= 2;
     auto blendedHeight = [&](float x, float z) { return TerrainHeightAt(x, z); };
 
+    // 表面贴图：一张表决定哪层材质挂哪张贴图（见 kSurfaceMaps）。挂上就进 textures_，
+    // Dispose 里和其它贴图一起释放；取不到的条目退回顶点色并在 stderr 说明。
+    std::vector<SurfaceTexture> surfaces(kSurfaceMapCount);
+    for (size_t i = 0; i < kSurfaceMapCount; ++i) {
+        surfaces[i] = LoadSurfaceTexture(renderer, kSurfaceMaps[i]);
+        if (surfaces[i].handle != kInvalidTexture) textures_.push_back(surfaces[i].handle);
+    }
+    const auto surfaceById = [&](const char* id) -> const SurfaceTexture* {
+        for (size_t i = 0; i < kSurfaceMapCount; ++i) {
+            if (surfaces[i].handle != kInvalidTexture &&
+                std::strcmp(kSurfaceMaps[i].materialId, id) == 0) {
+                return &surfaces[i];
+            }
+        }
+        return nullptr;
+    };
+
     // ---------------- 条带 + 墙 ----------------
     // 条带直接消费 Tessellate 的格子（V4-P1）：细分只算一次，碰撞那边读的是
     // 同一份 TrackCell，所以不存在"网格切 20 刀、碰撞切 21 刀"这种漂移。
     // 顶点色仍是逐格烘的，格沿弧长按材质的交替周期再切（PushStripQuad）。
-    MeshChunker strips(kMaxVerts);
+    MeshChunker strips(kMaxVerts);                 // 顶点色路径（护栏/路缘/标线/缓冲）
+    MeshChunker stripsTextured[kSurfaceMapCount];  // 每种贴图一桶（只多两次 draw）
     MeshChunker barriers(kMaxVerts);
+    // 横向 UV 用**米**。原先是 cell.u0/u1（整条剖面外沿归一化的 0..1）：一条 3 m 的
+    // 沥青带在里面只占 0.02，整张 1K 贴图被拉成一条竖线——这就是"路面没有材质"的
+    // 一半原因。改成剖面自己的 lateral（米），切片按 slice 插值：跨切片、跨段都连续，
+    // 贴图不会在格子接缝处跳。BandsAt 按段缓存：同一段的 10 条带共用一份剖面。
+    int profileCorridor = -1;
+    size_t profileSegment = static_cast<size_t>(-1);
+    CrossProfile profile;
+    const auto lateralAt = [&](int ci, const TrackCell& cell, float frac) {
+        if (profileCorridor != ci || profileSegment != cell.segment) {
+            profile = BandsAt(ci, cell.d0);
+            profileCorridor = ci;
+            profileSegment = cell.segment;
+        }
+        if (!profile.valid) return 0.f;
+        const float lo = profile.lateral[cell.band];
+        return lo + (profile.lateral[cell.band + 1] - lo) * frac;
+    };
     for (const TrackCell& cell : cells_) {
         if (cell.material < 0 || static_cast<size_t>(cell.material) >= materials_.size()) {
             continue;
@@ -174,8 +300,18 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         // 法线走 CellCornerNormal（渲染器与门禁共读同一个函数），四角各取一次。
         const Vec3 n[4] = {CellCornerNormal(cell, 0), CellCornerNormal(cell, 1),
                            CellCornerNormal(cell, 2), CellCornerNormal(cell, 3)};
-        PushStripQuad(strips, cell.corner[0], cell.corner[1], cell.corner[2], cell.corner[3], n,
-                      mat, cell.d0, cell.d1, cell.u0, cell.u1);
+        const SurfaceTexture* surface = surfaceById(mat.id.c_str());
+        int surfaceIndex = -1;
+        for (size_t i = 0; i < kSurfaceMapCount; ++i) {
+            if (surface != nullptr && surface == &surfaces[i]) surfaceIndex = static_cast<int>(i);
+        }
+        const float sliceCount = static_cast<float>(std::max(cell.sliceCount, 1));
+        const float u0 = lateralAt(cell.corridor, cell, static_cast<float>(cell.slice) / sliceCount);
+        const float u1 =
+            lateralAt(cell.corridor, cell, static_cast<float>(cell.slice + 1) / sliceCount);
+        MeshChunker& target = surfaceIndex >= 0 ? stripsTextured[surfaceIndex] : strips;
+        PushStripQuad(target, cell.corner[0], cell.corner[1], cell.corner[2], cell.corner[3], n,
+                      mat, cell.d0, cell.d1, u0, u1, surface);
     }
 
     // 墙/护栏：要素表 → 逐**段**条带（段 k = 样品 k → k+1，闭环最后一段回到 0）。
@@ -225,6 +361,9 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         }
     }
     upload(strips, kInvalidTexture);
+    for (size_t i = 0; i < kSurfaceMapCount; ++i) {
+        upload(stripsTextured[i], surfaces[i].handle);
+    }
     upload(barriers, kInvalidTexture);
 
     // ---------------- 标线（要素表，V4-P2） ----------------
@@ -301,6 +440,11 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     if (hasGrid) {
         const Color scenery{0.20f, 0.42f, 0.20f, 1.f};
         MeshChunker terrain(kMaxVerts);
+        // 草地贴图：地形是整张图上最大的一片"均匀色"，不铺贴图时它就是一块平板。
+        // UV 用世界坐标平面投影（x/z 除贴图尺寸）：格子上任意位置的纹素密度都一样，
+        // 相邻格之间也天然连续（不需要像条带那样按剖面算横向米数）。
+        const SurfaceTexture* ground = surfaceById("grass");
+        const float groundInvTile = ground != nullptr ? 1.f / std::max(ground->tile, 1e-3f) : 1.f;
         const float step = kTerrainMeshStep;
         const float minX = map.gridX.front(), maxX = map.gridX.back();
         const float minZ = map.gridZ.front(), maxZ = map.gridZ.back();
@@ -328,6 +472,12 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                     c = Color{Lerp(apron.r, scenery.r, t), Lerp(apron.g, scenery.g, t),
                               Lerp(apron.b, scenery.b, t), 1.f};
                 }
+                // 挂贴图时顶点色退成 tint（= 这里的渐变色 ÷ 贴图平均色），规矩与条带相同。
+                if (ground != nullptr) {
+                    c = Color{Clampf(c.r * ground->invMean[0], 0.f, 1.f),
+                              Clampf(c.g * ground->invMean[1], 0.f, 1.f),
+                              Clampf(c.b * ground->invMean[2], 0.f, 1.f), c.a};
+                }
                 colors[i] = c;
             }
         }
@@ -342,13 +492,30 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                 const Vec3& v10 = verts[i10];
                 const Vec3& v11 = verts[i11];
                 PushQuadColors(terrain, v00, v01, v10, v11, kUp, colors[i00], colors[i01],
-                               colors[i10], colors[i11], 0.f, 1.f, 0.f, 1.f);
+                               colors[i10], colors[i11], v00.x * groundInvTile, v01.x * groundInvTile,
+                               v00.z * groundInvTile, v10.z * groundInvTile);
             }
         }
-        upload(terrain, kInvalidTexture);
+        upload(terrain, ground != nullptr ? ground->handle : kInvalidTexture);
     }
 
     // ---------------- props ----------------
+    // 方向光烘焙。props 走的是"顶点色 + 雾"的着色器（不打光，见 render/raylib_impl.cpp
+    // 的 kColorFrag）——路面必须这样（颜色是烘好的），但建筑/看台/伞盖也走这条路时，
+    // 同一个材质的所有朝向是同一个颜色：看台的白色膜结构就成了一片**没有形体的白块**
+    // （2026-12 实机截图：副看台的荷叶伞盖看着像挂在杆子上的白树）。顶点色本来就是
+    // 逐顶点的（AP-08），所以在构建期把 N·L 乘进去：运行时零成本，明暗由几何自带。
+    const Environment sky = map.hasEnvironment ? map.environment : DefaultEnvironment();
+    const Vec3 sun = Normalize(Vec3{sky.sunDir[0], sky.sunDir[1], sky.sunDir[2]});
+    const float sunPower = std::max(sky.sunIntensity, 0.f);
+    const auto shade = [&](const Vec3& normal, const Color& albedo) {
+        const Vec3 n = LengthSq(normal) > 1e-12f ? Normalize(normal) : kUp;
+        const float lambert = std::max(Dot(n, sun), 0.f) * sunPower;
+        return Color{Clampf(albedo.r * (sky.ambient[0] + lambert), 0.f, 1.f),
+                     Clampf(albedo.g * (sky.ambient[1] + lambert), 0.f, 1.f),
+                     Clampf(albedo.b * (sky.ambient[2] + lambert), 0.f, 1.f), albedo.a};
+    };
+
     for (size_t pi = 0; pi < map.propProtos.size(); ++pi) {
         const PropProto& proto = map.propProtos[pi];
 
@@ -374,10 +541,11 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                     const Vec3& a = corners[k];
                     const Vec3& b = corners[(k + 1) % 4];
                     const Vec3 n = Normalize(Cross(b - a, kUp));
-                    const uint32_t i0 = trees.Push(a, n, 0.f, 0.f, trunk);
-                    const uint32_t i1 = trees.Push(b, n, 1.f, 0.f, trunk);
-                    const uint32_t i2 = trees.Push(a + kUp * th, n, 0.f, 1.f, trunk);
-                    const uint32_t i3 = trees.Push(b + kUp * th, n, 1.f, 1.f, trunk);
+                    const Color bark = shade(n, trunk);
+                    const uint32_t i0 = trees.Push(a, n, 0.f, 0.f, bark);
+                    const uint32_t i1 = trees.Push(b, n, 1.f, 0.f, bark);
+                    const uint32_t i2 = trees.Push(a + kUp * th, n, 0.f, 1.f, bark);
+                    const uint32_t i3 = trees.Push(b + kUp * th, n, 1.f, 1.f, bark);
                     trees.PushTriangle(i0, i1, i2);
                     trees.PushTriangle(i1, i3, i2);
                 }
@@ -386,13 +554,15 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                     for (int k = 0; k < 6; ++k) {
                         const float ang = (static_cast<float>(k) / 6.f) * 2.f * kPi;
                         const Vec3 dir{std::cos(ang), 0.f, -std::sin(ang)};   // 逆时针（见上）
-                        out[k] = trees.Push(base + dir * (radius * scale) + kUp * (y * scale),
-                                            Normalize(dir + kUp * ny), 0.f, 0.f, leaf);
+                        const Vec3 n = Normalize(dir + kUp * ny);
+                        out[k] = trees.Push(base + dir * (radius * scale) + kUp * (y * scale), n,
+                                            0.f, 0.f, shade(n, leaf));
                     }
                 };
                 ring(1.55f, 2.15f, 0.4f, low);
                 ring(1.05f, 4.05f, 0.5f, high);
-                const uint32_t apex = trees.Push(base + kUp * (5.8f * scale), kUp, 0.f, 0.f, leaf);
+                const uint32_t apex =
+                    trees.Push(base + kUp * (5.8f * scale), kUp, 0.f, 0.f, shade(kUp, leaf));
                 for (int k = 0; k < 6; ++k) {
                     const int k1 = (k + 1) % 6;
                     trees.PushTriangle(low[k], low[k1], high[k]);
@@ -443,6 +613,10 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                     color.b = proto.colors[v * 4 + 2] / 255.f;
                     color.a = proto.colors[v * 4 + 3] / 255.f;
                 }
+                // 无贴图的原型走"顶点色 + 雾"的着色器（不打光），所以把 N·L 烘进
+                // 顶点色；带贴图的原型走 lit 着色器，光照在运行时已经算过一次，
+                // 在这里烘就成了两次。
+                if (texture == kInvalidTexture) color = shade(normal, color);
                 meshes.Push(position, normal, proto.uvs.empty() ? 0.f : proto.uvs[v * 2 + 0],
                             proto.uvs.empty() ? 0.f : proto.uvs[v * 2 + 1], color);
             }
@@ -458,8 +632,12 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
 void Track::Render(IRenderer& renderer) const {
     const Transform origin{};
     // 颜色烘在顶点里，所以统一用白色着色；带贴图的原型把贴图一起传下去。
+    // 注意：地面顶点色目前是"材质色 ÷ 贴图均值"（按会走 lit 通路预先补偿的），
+    // 所以这里**不能**传 unlit——否则会双重压暗。要真正走 unlit，必须同时把
+    // 顶点色改回"材质色"，两处必须一起改，见 v3 发行说明的已知问题。
     for (const Draw& d : draws_) {
-        if (d.mesh != kInvalidMesh) renderer.DrawMesh(d.mesh, origin, Color::White(), d.texture);
+        if (d.mesh != kInvalidMesh)
+            renderer.DrawMesh(d.mesh, origin, Color::White(), d.texture);
     }
 }
 

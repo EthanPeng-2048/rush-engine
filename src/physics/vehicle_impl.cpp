@@ -874,6 +874,38 @@ void EnsureModel(IRenderer& renderer) {
     }
 }
 
+// 车模资产（assets/models/cars/*.cvb）缺失或损坏时的兜底：内建的低模车。
+// 留这条路径是为了失败模式可见——.cvb 是外部文件，装坏了应当还能开出一台车，
+// 而 DrawCarVisual 已经在 stderr 说明了缺什么。轮胎磨损淡出在这里不生效。
+void DrawBuiltInCar(IRenderer& renderer, const CarDrawInput& input, const Color& tint) {
+    EnsureModel(renderer);
+    const ModelCache& cache = GetModelCache();
+
+    Transform bodyT = input.chassis;
+    bodyT.position += TransformDirection(input.chassis, Vec3{0.f, -input.bodyDrop, 0.f});
+    if (input.shadowGrounded && renderer.ShadowsEnabled()) {
+        renderer.DrawMeshShadow(cache.body, bodyT, input.shadowGroundY,
+                                Color{0.f, 0.f, 0.f, 0.32f});
+    }
+    renderer.DrawMesh(cache.body, bodyT, tint, cache.livery);
+
+    for (const WheelDraw& draw : kWheelDraws) {
+        Quat rot = input.chassis.rotation;
+        if (IsFront(draw.wheelIndex)) {
+            rot = rot * Quat::FromAxisAngle(Vec3{0.f, 1.f, 0.f}, input.steerRad);
+        }
+        rot = rot * Quat::FromAxisAngle(Vec3{1.f, 0.f, 0.f}, input.spinRad);
+
+        Transform t;
+        t.position = TransformPoint(
+            input.chassis,
+            Vec3{draw.anchorX, -input.suspensionLength[static_cast<size_t>(draw.wheelIndex)],
+                 draw.anchorZ});
+        t.rotation = rot;
+        renderer.DrawMesh(cache.wheel, t, Color{0.45f, 0.45f, 0.48f, 1.f}, cache.livery);
+    }
+}
+
 void Vehicle::Spawn(IPhysicsWorld& world, const Transform& pose, const VehicleParams& params,
                     void* userData) {
     world_ = &world;
@@ -1394,45 +1426,32 @@ void Vehicle::Render(IRenderer& renderer, const Color& tint) const {
 void Vehicle::RenderPose(IRenderer& renderer, const Transform& transform,
                          const VehicleState& state, const VehicleParams& params,
                          const Color& tint) {
-    EnsureModel(renderer);
-    const ModelCache& cache = GetModelCache();
-
-    // Body: rigidly attached to the chassis, its ground plane at the wheel
-    // contact (static ride height below the chassis origin).
-    Transform bodyT = transform;
-    bodyT.position += TransformDirection(transform, Vec3{0.f, -(kStaticSuspension + params.wheelRadius), 0.f});
-
-    if (renderer.ShadowsEnabled()) {
-        bool grounded = false;
-        float groundY = 0.f;
-        for (const WheelState& wheel : state.wheels) {
-            if (!wheel.grounded) continue;
-            if (!grounded || wheel.contactPoint.y < groundY) groundY = wheel.contactPoint.y;
-            grounded = true;
-        }
-        if (grounded) {
-            renderer.DrawMeshShadow(cache.body, bodyT, groundY, Color{0.f, 0.f, 0.f, 0.32f});
+    CarDrawInput input;
+    input.chassis = transform;
+    // 模型的「地面平面」= 轮胎接地面，离底盘原点 = 静态悬挂长度 + 物理轮半径。
+    input.bodyDrop = kStaticSuspension + params.wheelRadius;
+    input.wheelRadius = params.wheelRadius;
+    input.steerRad = state.steerAngleDeg * kDegToRad;
+    input.spinRad = state.wheelSpin;
+    for (size_t i = 0; i < state.wheels.size(); ++i) {
+        const WheelState& wheel = state.wheels[i];
+        // 腾空时把轮子挂在静态行程上，避免解算出来的 0 长度把轮子塞进车里。
+        input.suspensionLength[i] = wheel.grounded ? wheel.suspensionLength : kStaticSuspension;
+        if (wheel.grounded && (!input.shadowGrounded || wheel.contactPoint.y < input.shadowGroundY)) {
+            input.shadowGroundY = wheel.contactPoint.y;
+            input.shadowGrounded = true;
         }
     }
 
-    renderer.DrawMesh(cache.body, bodyT, tint, cache.livery);
-
-    const float steerRad = state.steerAngleDeg * kDegToRad;
-    for (const WheelDraw& draw : kWheelDraws) {
-        const WheelState& wheel = state.wheels[draw.wheelIndex];
-        const float suspLen = wheel.grounded ? wheel.suspensionLength : kStaticSuspension;
-
-        Quat rot = transform.rotation;
-        if (IsFront(draw.wheelIndex)) {
-            rot = rot * Quat::FromAxisAngle(Vec3{0.f, 1.f, 0.f}, steerRad);
-        }
-        rot = rot * Quat::FromAxisAngle(Vec3{1.f, 0.f, 0.f}, state.wheelSpin);
-
-        Transform t;
-        t.position = TransformPoint(transform, Vec3{draw.anchorX, -suspLen, draw.anchorZ});
-        t.rotation = rot;
-        const float wearTint = 1.f - wheel.wear * 0.45f;
-        renderer.DrawMesh(cache.wheel, t, Color{0.45f, 0.45f, 0.48f, wearTint}, cache.livery);
+    // 外观跟着**车本身**走，不跟全局赛季走：2026 规则的车装了主动空力（X/Z
+    // 模式），2025 没有。于是设置里换 SEASON 预设，车壳同时换掉，不需要第二条
+    // 开关，也不会出现"2026 物理配 2025 壳"这种对不上的组合。
+    const CarAppearance appearance =
+        HasCapability(params.capabilities, VehicleCapability::ActiveAero)
+            ? CarAppearance::F1_2026
+            : CarAppearance::F1_2025;
+    if (!DrawCarVisual(renderer, appearance, input, tint)) {
+        DrawBuiltInCar(renderer, input, tint);
     }
 }
 

@@ -38,12 +38,16 @@ add_library(rush-engine STATIC
     src/physics/ers_impl.cpp
     src/physics/collision_bus.cpp
     src/render/null_impl.cpp
+    src/render/headless_impl.cpp
+    src/render/car_visual.cpp
     src/render/texture_decode.cpp
     src/track/collision.cpp
     src/track/geometry.cpp
     src/track/mesh_chunker.cpp
     src/track/track_model.cpp
+    src/lapsim/lapsim.cpp
     src/ui/ui_impl.cpp
+    src/ui/hud.cpp
 )
 target_sources(rush-engine PUBLIC
     FILE_SET CXX_MODULES
@@ -56,7 +60,9 @@ target_sources(rush-engine PUBLIC
         modules/job.cppm
         modules/runtime.cppm
         modules/track.cppm
+        modules/lapsim.cppm
         modules/ui.cppm
+        modules/hud.cppm
 )
 
 add_library(rush::engine ALIAS rush-engine)

@@ -1,5 +1,8 @@
 module;
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -78,6 +81,142 @@ void FreeTexturePixels(const uint8_t* pixels);
 using TextureHandle = uint32_t;
 constexpr TextureHandle kInvalidTexture = 0;
 
+// ---------------------------------------------------------------------------
+// 天空里的太阳高光（V4-P8）
+//
+// 天空原来只是两段纵向渐变：抬头/转身时完全看不出「光从哪个方向来」，这是假天
+// 空最明显的破绽。引擎没有环境贴图通道，所以这里用**屏幕空间**的径向渐变近似：
+// 把 environment.csv 的 sun_dir（两个着色器都把它当 L 用，即**指向太阳**的方向）
+// 投到屏幕上，从外到内叠若干层「中心有 alpha、外沿 alpha=0」的圆。
+//
+// 两个后端都只从这一份计划出图（raylib 用 DrawCircleGradient 画，headless 逐像素
+// 按同一公式铺）：投影和层参数只有一处，不会出现「改了一边另一边悄悄不一致」
+// （AP-01）。
+struct SunLayer {
+    Vec2f center{};        // 屏幕像素坐标（原点左上）
+    float radius = 0.f;    // 像素
+    Color color{};         // rgb 固定，强度在 alpha 里；外沿 alpha 恒为 0
+};
+
+constexpr int kSunLayerCount = 6;
+
+struct SunGlowPlan {
+    bool visible = false;
+    std::array<SunLayer, kSunLayerCount> layers{};
+};
+
+// 太阳在地平线以上时给出 5 层（宽雾 → 辉光 → 核心），否则 visible = false。
+SunGlowPlan PlanSunGlow(const CameraDesc& camera, const Environment& env, int width, int height);
+
+inline Vec3 SunCross(const Vec3& a, const Vec3& b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+inline float SunDot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+inline SunGlowPlan PlanSunGlow(const CameraDesc& camera, const Environment& env, int width,
+                               int height) {
+    SunGlowPlan plan;
+    if (width <= 0 || height <= 0) return plan;
+
+    // sun_dir 在着色器里就是 L（指向太阳），所以这里直接用，不要取反。
+    Vec3 sun{env.sunDir[0], env.sunDir[1], env.sunDir[2]};
+    const float sunLen =
+        std::sqrt(SunDot(sun, sun));
+    if (sunLen < 1e-5f) return plan;
+    sun = {sun.x / sunLen, sun.y / sunLen, sun.z / sunLen};
+    const float altitude = std::asin(Clampf(sun.y, -1.f, 1.f));
+    // 太阳落在地平线以下就没有高光（这张图的「地平线」就是 fog 色那条线）。
+    if (altitude <= -0.02f) return plan;
+
+    const Vec3 forwardV{camera.target.x - camera.position.x, camera.target.y - camera.position.y,
+                        camera.target.z - camera.position.z};
+    const float fwdLen = std::sqrt(SunDot(forwardV, forwardV));
+    if (fwdLen < 1e-5f) return plan;
+    const Vec3 forward{forwardV.x / fwdLen, forwardV.y / fwdLen, forwardV.z / fwdLen};
+    const Vec3 rightV = SunCross(forward, camera.up);
+    const float rightLen = std::sqrt(SunDot(rightV, rightV));
+    if (rightLen < 1e-5f) return plan;   // 视线与 up 平行：没有可用的屏幕基
+    const Vec3 right{rightV.x / rightLen, rightV.y / rightLen, rightV.z / rightLen};
+    const Vec3 up = SunCross(right, forward);
+
+    const float halfFov = 0.5f * camera.fovYDeg * 0.017453292519943295f;
+    const float tanHalfY = std::tan(halfFov);
+    if (std::fabs(tanHalfY) < 1e-6f) return plan;
+    const float aspect = static_cast<float>(width) / static_cast<float>(height);
+    const float tanHalfX = tanHalfY * aspect;
+
+    // 方向 → 屏幕像素。透视投影：NDC = (d·right / (d·forward · tanHalf))，屏幕 y 向下。
+    const auto project = [&](const Vec3& d, Vec2f& out) {
+        const float depth = SunDot(d, forward);
+        if (depth <= 0.05f) return false;   // 在背后（或贴着近平面）
+        const float ndcX = SunDot(d, right) / (depth * tanHalfX);
+        const float ndcY = SunDot(d, up) / (depth * tanHalfY);
+        out.x = (ndcX * 0.5f + 0.5f) * static_cast<float>(width);
+        out.y = (0.5f - ndcY * 0.5f) * static_cast<float>(height);
+        return true;
+    };
+    // 角半径 → 像素半径（竖直方向的角度尺度；天空的横向拉伸交给屏幕投影自然产生）。
+    const auto radiusFor = [&](float angleRad) {
+        return std::tan(Clampf(angleRad, 0.f, 1.5f)) / tanHalfY * (0.5f * static_cast<float>(height));
+    };
+
+    Vec2f center{};
+    if (!project(sun, center)) return plan;
+
+    // 低太阳时地平线附近才起雾：太阳越高，那圈暖色越淡（但保留一点余量）。
+    const float lowerHaze = Clampf(1.f - altitude / 1.1f, 0.15f, 1.f);
+    // 高光强度跟地图写的 sun_intensity 走：1.25（上海）刚好满强度。
+    // APEX_SUN=0 关掉整层（A/B 截图与帧时对照用，和 APEX_MSAA 一样是 QA 旋钮）。
+    const char* sunEnv = std::getenv("APEX_SUN");
+    if (sunEnv != nullptr && sunEnv[0] == '0') return plan;
+    const float strength = Clampf(env.sunIntensity * 0.8f, 0.f, 1.f);
+
+    // 地平线雾块的中心：太阳的方位角，但压到地平线上方一点点。
+    Vec3 horizonDir{sun.x, 0.f, sun.z};
+    const float horizonLen = std::sqrt(SunDot(horizonDir, horizonDir));
+    if (horizonLen < 1e-5f) horizonDir = {1.f, 0.f, 0.f};
+    else horizonDir = {horizonDir.x / horizonLen, horizonDir.y / horizonLen,
+                       horizonDir.z / horizonLen};
+    const float hazeElev = 0.06f;
+    const Vec3 hazeDir{horizonDir.x * std::cos(hazeElev), std::sin(hazeElev),
+                       horizonDir.z * std::cos(hazeElev)};
+    Vec2f hazeCenter{};
+    const bool hazeVisible = project(hazeDir, hazeCenter);
+
+    struct LayerSpec {
+        float angle;   // 角半径（rad）
+        float alpha;   // 中心 alpha（未乘强度）
+        float rgb[3];
+    };
+    // 从外到内。最外两圈是「大气散射」：太阳在天上 50° 时，朝向它的那半片天本来
+    // 就比背对它的一侧亮——半径必须够大，否则太阳一离开视锥，整片天空又变回平的
+    // （实测：半径 0.3 rad 时，追车视角里只碰到视锥的一个角，等于没开）。往里
+    // 依次是辉光、高光晕、日面本体。
+    const LayerSpec specs[kSunLayerCount] = {
+        {0.62f, 0.16f, {1.00f, 0.94f, 0.84f}},   // 大气（径向大范围）
+        {0.62f, 0.11f, {1.00f, 0.92f, 0.80f}},   // 地平线暖雾（压在地平线上）
+        {0.30f, 0.22f, {1.00f, 0.95f, 0.86f}},   // 大辉光
+        {0.12f, 0.34f, {1.00f, 0.98f, 0.92f}},   // 中辉光
+        {0.050f, 0.55f, {1.00f, 0.99f, 0.96f}},  // 高光晕
+        {0.014f, 0.95f, {1.00f, 1.00f, 0.99f}},  // 日面
+    };
+    // 第 0、1 层同心但不同心源：0 在太阳上，1 压在地平线的同一方位。
+    plan.layers[1].center = hazeVisible ? hazeCenter : center;
+    plan.layers[1].radius = radiusFor(specs[1].angle);
+    plan.layers[1].color = {specs[1].rgb[0], specs[1].rgb[1], specs[1].rgb[2],
+                            specs[1].alpha * strength * lowerHaze};
+    for (int i = 0; i < kSunLayerCount; ++i) {
+        if (i == 1) continue;
+        plan.layers[i].center = center;
+        plan.layers[i].radius = radiusFor(specs[i].angle);
+        plan.layers[i].color = {specs[i].rgb[0], specs[i].rgb[1], specs[i].rgb[2],
+                                specs[i].alpha * strength};
+    }
+    plan.visible = true;
+    return plan;
+}
+
 // Unified render interface. The game layer only talks to this, so the
 // backend (raylib today, something else later) is replaceable.
 // Input lives in rush.engine.input — this interface is render-only.
@@ -112,8 +251,11 @@ public:
     // Draw a mesh. When `texture` is set, the mesh's albedo is sampled from it
     // and a lit material is applied (diffuse + specular); when it is
     // kInvalidTexture the mesh falls back to the unlit vertex-color path.
+    // unlit：带贴图但不打光。地面（沥青/草地/路肩）的顶点色是烘好的平均反照率、
+    // 贴图只提供细节；走 lit 会被 ambient + N·L 提亮（×1.1~1.6）再盖一层加法高光，
+    // 结果就是路面发白、细节被面纱糊平。
     virtual void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
-                          TextureHandle texture = kInvalidTexture) = 0;
+                          TextureHandle texture = kInvalidTexture, bool unlit = false) = 0;
     // Cheap quality-option shadow: squashes the mesh onto the ground plane at
     // groundY (top-down footprint) and draws it translucent dark.
     virtual void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
@@ -166,7 +308,7 @@ public:
     MeshHandle CreateMesh(const MeshData& data) override;
     void DestroyMesh(MeshHandle handle) override;
     void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
-                  TextureHandle texture = kInvalidTexture) override;
+                  TextureHandle texture = kInvalidTexture, bool unlit = false) override;
     void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
                         const Color& tint) override;
     TextureHandle CreateTexture(const TextureData& data) override;
@@ -246,7 +388,7 @@ public:
     MeshHandle CreateMesh(const MeshData& data) override;
     void DestroyMesh(MeshHandle handle) override;
     void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
-                  TextureHandle texture = kInvalidTexture) override;
+                  TextureHandle texture = kInvalidTexture, bool unlit = false) override;
     void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
                         const Color& tint) override;
     TextureHandle CreateTexture(const TextureData& data) override;
@@ -265,6 +407,130 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+
+// 软件光栅化后端：没有窗口、没有 GPU、不碰显示会话。它把三角形、2D 矩形和文字
+// 真的画进一张 CPU 像素缓冲，所以远程会话断开 / 锁屏（raylib 的 InitWindow 直接
+// 报 "Failed to initialize platform"）时 `--shot` 与视觉门禁仍然能出图。
+//
+// 与 RaylibBackend 的**像素级对齐**是契约，不是巧合：
+//   - 透视相机用 raylib 的 near/far（0.01 / 1000），屏幕 y 向下；
+//   - 两条着色通路照抄 raylib_impl.cpp 里的 GLSL：带贴图的走 lit
+//     （ambient + N·L + H 的 40 次幂高光 + 雾），顶点色的走 color（不打光 + 雾）；
+//   - BeginFrame 的天空渐变、DrawGrid 的线与颜色、文字的度量（10px 位图字库，
+//     字距 = size/10）都按 raylib 的算法实现，HUD 排版才不会歪。
+// 做不到的地方**显式记账**（Diagnostics，AP-10 不许静默失效）：
+//   - 贴图只有最近邻点采样，没有 mipmap / 双线性 / 各向异性；
+//   - 没有抗锯齿、没有 MSAA，DrawLine3D 是 1px；
+//   - ApplyVideo 只能改分辨率：无窗口，无 vsync，无全屏。
+class HeadlessBackend final : public IRenderer {
+public:
+    ~HeadlessBackend() override;
+
+    bool Init(int width, int height, const std::string& title) override;
+    void Shutdown() override;
+    bool ShouldClose() const override;
+    void BeginFrame() override;
+    void BeginScene() override;
+    void EndScene() override;
+    void EndFrame() override;
+    void SetCamera(const CameraDesc& camera) override;
+    void SetEnvironment(const Environment& environment) override;
+    int ScreenWidth() const override;
+    int ScreenHeight() const override;
+    void ApplyVideo(const VideoConfig& video) override;
+    bool ShadowsEnabled() const override;
+    MeshHandle CreateMesh(const MeshData& data) override;
+    void DestroyMesh(MeshHandle handle) override;
+    void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
+                  TextureHandle texture = kInvalidTexture, bool unlit = false) override;
+    void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
+                        const Color& tint) override;
+    TextureHandle CreateTexture(const TextureData& data) override;
+    void DestroyTexture(TextureHandle handle) override;
+    void DrawBox(const Vec3& halfExtents, const Transform& transform, const Color& color) override;
+    void DrawLine3D(const Vec3& start, const Vec3& end, const Color& color) override;
+    void DrawGrid(int slices, float spacing) override;
+    void DrawRect2D(float x, float y, float w, float h, const Color& color) override;
+    void DrawText2D(const std::string& text, float x, float y, int size, const Color& color) override;
+    Vec2f MeasureText2D(const std::string& text, int size) const override;
+    double TimeSeconds() const override;
+    float FrameTime() const override;
+    void CaptureScreenshot(const std::string& path) override;
+
+    // 最近一帧的像素（RGBA8，行主序，第 0 行是屏幕顶行）。门禁可以直接读像素
+    // 断言颜色，不必先解 PNG。
+    const std::vector<uint8_t>& Pixels() const;
+    int FrameCount() const;
+
+    // 降级/失败路径的计数：门禁据此断言"这张图里没有静默丢失的部分"。
+    struct Diagnostics {
+        int frames = 0;
+        int meshesDrawn = 0;
+        int meshesSkipped = 0;      // 未知或空 mesh 的 handle
+        int trianglesDrawn = 0;
+        int trianglesCulled = 0;    // 背面剔除
+        int texturedSamples = 0;    // 点采样贴图的次数（无 mip）
+        int shadowsDrawn = 0;
+        int linesDrawn = 0;
+        int textGlyphs = 0;
+        int screenshotsWritten = 0;
+        int screenshotsFailed = 0;
+    };
+    const Diagnostics& Stats() const;
+
+    // 每帧固定的 dt（与 NullBackend 一致）：截图必须可重放，所以时间不读墙钟。
+    float frameDt = 1.f / 60.f;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+
+// ---------------------------------------------------------------------------
+// 车模外观。两套车是**两份烘好的资产**（`assets/models/cars/*.cvb`），不是两套
+// 代码：本模块只负责把几何放上去，赛季选择由调用方给（见 Vehicle::RenderPose）。
+//
+// 为什么资产是离线烘的：引擎没有 PBR，`DrawMesh` 给一个 mesh 只有一张 albedo
+// 贴图和一份 tint，默认通路是 texture × 顶点色 × tint。源模型的颜色分别存在
+// `baseColorFactor`（2025：8 个纯色，无贴图）和 `baseColorTexture`（2026）里，
+// 直接塞进来要么没颜色，要么被乘两次暗掉。所以颜色在离线阶段烘进顶点色
+// （线性 → sRGB 也在这里做），运行时只上传几何。细节见
+// tools/make_car_visuals.py 与 assets/models/cars/README.md。
+enum class CarAppearance : std::uint8_t {
+    F1_2025 = 0,   // 2025 技术规则外观（默认）
+    F1_2026 = 1,   // 2026 概念外观
+};
+
+// 一帧的车辆绘制输入。只带数值，不带 VehicleState —— 渲染层不认识物理层的
+// 类型（分层：render 不 import physics）。
+struct CarDrawInput {
+    Transform chassis;
+    // 模型「地面平面」相对底盘原点的下沉量 [m]。资产把轮胎接地面定在 y=0，
+    // 所以这个值 = 静态悬挂长度 + 物理轮半径。
+    float bodyDrop = 0.f;
+    // 物理轮半径：视觉轮胎的接地面与车身对齐到同一条线上（见 DrawCarVisual）。
+    float wheelRadius = 0.33f;
+    float steerRad = 0.f;
+    float spinRad = 0.f;
+    // 四个轮的实际悬挂长度 [m]，索引 0=前左 1=前右 2=后左 3=后右。
+    std::array<float, 4> suspensionLength{};
+    // 贴地阴影（质量选项）：grounded 为 false 时不画。
+    bool shadowGrounded = false;
+    float shadowGroundY = 0.f;
+};
+
+// 画一台车（车身 + 四个独立车轮）。资产缺失时返回 false，并在 stderr 说明
+// 原因（AP-10：不许静默失效），调用方据此退回自己的兜底模型。
+bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance,
+                   const CarDrawInput& input, const Color& tint);
+
+// 资产是否已成功载入（门禁/自检用；不会触发加载）。
+bool CarVisualLoaded(CarAppearance appearance);
+// 资产自报的渲染尺寸 [m]：length(Z) / width(X) / height(Y)。未载入时为 0。
+void CarVisualExtent(CarAppearance appearance, float& length, float& width, float& height);
+const char* CarAppearanceName(CarAppearance appearance);
 
 
 }  // namespace apex
