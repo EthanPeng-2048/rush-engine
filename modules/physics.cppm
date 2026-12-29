@@ -968,6 +968,14 @@ struct CarFrame {
 // kinematic grip angle delta = L * a_max(v) / v^2 (see Vehicle::SteerEnvelope).
 float SteerEnvelopeDeg(const VehicleParams& p, float speed);
 
+// 横向抓地预算 [m/s²]：轮胎项（前后 D0 均值 × 0.92）×g + 气动下压力项。
+// **这是唯一的真源。** 它原来散在四处：AI 的速度目标（Game.cpp）、判罚 R-07 的
+// 限速（RuleSystem）、门禁的标定车（RuleGates 的 kGripRef=0.75）以及
+// SteerEnvelopeDeg 自己 —— 其中门禁那份只有真车的一半，导致黄旗限速门禁对生产
+// 路径没有判别力（docs/never-again.md AP-01）。
+// speed=0 即"只算轮胎"（AI 的用法：这套模型里下压力不等于额外横向抓地）。
+float LateralGripLimit(const VehicleParams& p, float speed);
+
 // ============================================================================
 // Car components. Each owns Params + State + Step; none touches L1 directly
 // except where the job is geometric (Suspension raycast, AeroKit reads frame).

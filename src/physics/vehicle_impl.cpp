@@ -249,10 +249,14 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
 // ============================================================================
 // Component implementations.
 
-float SteerEnvelopeDeg(const VehicleParams& p, float speed) {
+float LateralGripLimit(const VehicleParams& p, float speed) {
     const float gripRef = 0.5f * (p.frontTire.D0 + p.rearTire.D0);
     const float dfPerV2 = 0.5f * p.aero.airDensity * p.aero.downforceArea / p.mass;
-    const float aMax = 9.81f * gripRef * 0.92f + dfPerV2 * speed * speed;
+    return 9.81f * gripRef * 0.92f + dfPerV2 * speed * speed;
+}
+
+float SteerEnvelopeDeg(const VehicleParams& p, float speed) {
+    const float aMax = LateralGripLimit(p, speed);
     return std::min(21.f, 1.2f * p.wheelbase * aMax / (speed * speed + 1.f) * kRadToDeg);
 }
 
