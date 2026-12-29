@@ -383,6 +383,7 @@ void Track::Resample(const MapData& map, float spacing) {
         // ---- 7. 地形混合参考点（只收参与混合的走廊） ----
         if (c.terrainBlend) {
             const int corridorId = static_cast<int>(corridors_.size());
+            const size_t refBase = terrainRefs_.size();
             for (size_t si = 0; si < c.samples.size(); ++si) {
                 const TrackSample& s = c.samples[si];
                 // 这个样品能代表的纵向半径：相邻段里较长的那条 × 0.75。取"平均
@@ -427,6 +428,28 @@ void Track::Resample(const MapData& map, float spacing) {
                     ref.slope[side] = Clampf(slope, -1.f, 1.f);
                 }
                 terrainRefs_.push_back(ref);
+            }
+            // 沿边的邻居：同一条走廊的相邻样品，闭环时首尾相接。平台外沿是这些
+            // 样品外沿点连成的折线，TerrainSampleAt 按弧长在两者之间插值。
+            const size_t sampleCount = c.samples.size();
+            for (size_t si = 0; si < sampleCount; ++si) {
+                TerrainRef& r = terrainRefs_[refBase + si];
+                const bool hasPrev = si > 0 || c.closed;
+                const bool hasNext = si + 1 < sampleCount || c.closed;
+                if (hasPrev) {
+                    const size_t pi = (si > 0) ? si - 1 : sampleCount - 1;
+                    r.prev = static_cast<int>(refBase + pi);
+                    r.prevLen = (si > 0)
+                                    ? c.samples[si].distance - c.samples[pi].distance
+                                    : c.samples[si].distance + (c.length - c.samples[pi].distance);
+                }
+                if (hasNext) {
+                    const size_t ni = (si + 1 < sampleCount) ? si + 1 : 0;
+                    r.next = static_cast<int>(refBase + ni);
+                    r.nextLen = (si + 1 < sampleCount)
+                                    ? c.samples[ni].distance - c.samples[si].distance
+                                    : (c.length - c.samples[si].distance) + c.samples[ni].distance;
+                }
             }
         }
 
@@ -901,9 +924,13 @@ void Track::BuildTerrainIndex() {
     }
 }
 
-float Track::TerrainHeightAt(float x, float z) const {
+float Track::TerrainHeightAt(float x, float z) const { return TerrainSampleAt(x, z).height; }
+
+Track::TerrainSample Track::TerrainSampleAt(float x, float z) const {
+    TerrainSample out;
     const float grid = GridHeightAt(x, z);
-    if (terrainRefs_.empty()) return grid;
+    out.height = grid;
+    if (terrainRefs_.empty()) return out;
 
     // 一遍扫描回答三件事：
     //   1) 覆盖这个点的**每一条**剖面都是上限（并排走廊、插值接缝）；
@@ -920,6 +947,12 @@ float Track::TerrainHeightAt(float x, float z) const {
     float nearSigned = 1e30f;   // 到该 ref 平台外沿的有符号距离（<0 = 在平台内）
     float nearAbs = 0.f;
     bool nearLeft = false;
+    // 这个点落在哪些样品的平台**里面**。那些平台都是天花板（地面必须待在它们
+    // 底下），但选中的那个样品要除外——它自己的外沿那一支本来就保证在路面之下，
+    // 再拿它的低壳去压，就会在平台外沿上造出一道 0.26 m 的崖（门禁在外沿外 1 m
+    // 读到 0.386 m 的"台阶"就是这么来的）。
+    const TerrainRef* covering[64];
+    int coveringCount = 0;
     auto consider = [&](const TerrainRef& r) {
         if (!(r.reach > 0.f)) return;
         const Vec3 delta{x - r.position.x, 0.f, z - r.position.z};
@@ -930,9 +963,7 @@ float Track::TerrainHeightAt(float x, float z) const {
         const float absLat = std::fabs(lat);
         const bool left = lat < 0.f;
         const float edgeAbs = std::fabs(r.edgeLat[left ? 0 : 1]);
-        if (absLat <= std::fabs(r.edgeLat[left ? 0 : 1]) + 0.02f) {
-            ceiling = std::min(ceiling, r.position.y + r.lowDh - kTerrainShell);
-        }
+        if (absLat <= edgeAbs + 0.02f && coveringCount < 64) covering[coveringCount++] = &r;
         const float e = absLat - edgeAbs;
         if (std::fabs(e) < std::fabs(nearSigned)) {
             nearSigned = e;
@@ -946,7 +977,8 @@ float Track::TerrainHeightAt(float x, float z) const {
         const int ix = static_cast<int>(std::floor((x - bucketOriginX_) / kBucket));
         const int iz = static_cast<int>(std::floor((z - bucketOriginZ_) / kBucket));
         if (ix < 0 || ix >= bucketNx_ || iz < 0 || iz >= bucketNz_) {
-            return std::min(grid, ceiling);
+            out.height = std::min(grid, ceiling);
+            return out;
         }
         for (const int idx : terrainBuckets_[static_cast<size_t>(iz) *
                                                  static_cast<size_t>(bucketNx_) +
@@ -957,25 +989,82 @@ float Track::TerrainHeightAt(float x, float z) const {
         for (const TerrainRef& r : terrainRefs_) consider(r);
     }
 
-    if (!near) return std::min(grid, ceiling);
-    const float blend = std::max(near->blend, 1.f);
-    float h = 0.f;
-    if (nearSigned <= 0.f) {
-        // 平台以内：表面函数再压一个薄壳。网格是 10 m 的直边，顶点压在路面下
-        // 不代表直边也压得住（弦高 ≈ κ·h²/8），薄壳就是这个余量。
-        h = near->position.y + near->lowDh - kTerrainShell;
-    } else {
-        // 平台以外：**表面函数本身** —— 顺着最外带的坡度继续走。P0 这里是一圈
-        // 平肩 + smoothstep 抬起来，于是草地和路肩外沿之间恒有 20 cm 的台阶。
-        h = near->position.y + ApronDh(*near, nearLeft, nearAbs) - kTerrainApronDroop;
+    if (!near) {
+        for (int k = 0; k < coveringCount; ++k) {
+            ceiling = std::min(ceiling, covering[k]->position.y + covering[k]->lowDh -
+                                            kTerrainShell);
+        }
+        out.height = std::min(grid, ceiling);
+        return out;
     }
+    // 天花板 = 别的样品平台底下的深壳。自己的那份不算（见 consider 的注释）。
+    for (int k = 0; k < coveringCount; ++k) {
+        if (covering[k] == near) continue;
+        ceiling = std::min(ceiling, covering[k]->position.y + covering[k]->lowDh - kTerrainShell);
+    }
+    const int side = nearLeft ? 0 : 1;
+
+    // 沿边插值：平台外沿是样品外沿点连成的**折线**，不是每个样品自己那条无限长
+    // 的边线。只取最近样品时，相邻样品外沿差多少，地面就在两者之间跳多少——上赛
+    // d≈2803.7 左外沿相邻样品相差 1.1 m，于是"外沿外 1 m"的那一点被判成"平台内
+    // 7 mm"，草地比路肩低 0.386 m。t 钳到 ±0.5：宁可相邻两个样品给出同一个中点
+    // 值，也不让"最近样品"在地面上翻脸。
+    const Vec3 nearDelta{x - near->position.x, 0.f, z - near->position.z};
+    const float along = Dot(nearDelta, near->forward);
+    const TerrainRef* toward = nullptr;
+    float t = 0.f;
+    if (along >= 0.f && near->next >= 0 && near->nextLen > 1e-3f) {
+        toward = &terrainRefs_[static_cast<size_t>(near->next)];
+        t = std::min(along / near->nextLen, 0.5f);
+    } else if (along < 0.f && near->prev >= 0 && near->prevLen > 1e-3f) {
+        toward = &terrainRefs_[static_cast<size_t>(near->prev)];
+        t = std::max(along / near->prevLen, -0.5f);
+    }
+    const float w = std::fabs(t);
+    const float edgeLatI =
+        toward ? Lerp(near->edgeLat[side], toward->edgeLat[side], w) : near->edgeLat[side];
+    const float edgeDhI =
+        toward ? Lerp(near->edgeDh[side], toward->edgeDh[side], w) : near->edgeDh[side];
+    const float slopeI = toward ? Lerp(near->slope[side], toward->slope[side], w) : near->slope[side];
+    const float lowDhI = toward ? Lerp(near->lowDh, toward->lowDh, w) : near->lowDh;
+    const float centerY =
+        toward ? Lerp(near->position.y, toward->position.y, w) : near->position.y;
+    const float blendRef = toward ? Lerp(near->blend, toward->blend, w) : near->blend;
+    const float signedEdge = nearAbs - std::fabs(edgeLatI);
+
+    out.corridor = near->corridor;
+    out.signedEdge = signedEdge;
+    out.onLeft = nearLeft;
+    out.edgeLat = edgeLatI;
+    out.edgeDh = edgeDhI;
+    out.slope = slopeI;
+    out.lowDh = lowDhI;
+    out.blend = blendRef;
+    out.center = Vec3{near->position.x, centerY, near->position.z};
+    out.inside = signedEdge <= 0.f;
+
+    const float blend = std::max(blendRef, 1.f);
+    // 外沿两侧给**同一个高度**，平台内的降深在路面底下完成。原来这里是硬切换
+    // （外沿外 2 cm / 内 28 cm），跳变正好落在平台外沿上：门禁在外沿外 1 m 读到
+    // 深壳（0.386 m 的"台阶"），而 2 m 的地面网格跨着这道崖插值又会在路面上冒头
+    // （实测 +13 mm）。rampLen 取 1.5 m：降深全部发生在最外那条带（≥3 m）底下。
+    const float apronAtEdge = centerY + edgeDhI - kTerrainApronDroop;
+    const float floorH = centerY + lowDhI - kTerrainShell;
+    const float inside = Clampf(-signedEdge / 1.5f, 0.f, 1.f);
+    TerrainRef edge = *near;
+    edge.edgeLat[side] = edgeLatI;
+    edge.edgeDh[side] = edgeDhI;
+    edge.slope[side] = slopeI;
+    const float apron = centerY + ApronDh(edge, nearLeft, nearAbs) - kTerrainApronDroop;
+    float h = out.inside ? Lerp(apronAtEdge, floorH, inside) : apron;
     // 交给远景地形之前先走完**一格**：网格的直边跨在平台外沿上，若顶点已经在
     // 往远景爬，三角形就会以毫米级顶到路面上（实测 3 个点 2 mm）。P0 在同样的
     // 位置铺的是一圈死平的肩，P2 换成"继续最外带的坡度"——这 10 m 现在是坡。
-    const float t = Clampf((nearSigned - kTerrainMeshStep) / blend, 0.f, 1.f);
-    const float s = t * t * (3.f - 2.f * t);
+    const float tBlend = Clampf((signedEdge - kTerrainMeshStep) / blend, 0.f, 1.f);
+    const float s = tBlend * tBlend * (3.f - 2.f * tBlend);
     h = Lerp(h, grid, s);
-    return std::min(h, ceiling);
+    out.height = std::min(h, ceiling);
+    return out;
 }
 
 float Track::ProfileReach(int corridorId, float distance) const {

@@ -307,6 +307,25 @@ public:
     // 渲染构建器与门禁读同一份——"地形压在路面上"这类问题只能在这里断言。
     float TerrainHeightAt(float x, float z) const;
 
+    // TerrainHeightAt 的**可解释版**：同一次判定，把"用了哪个样品、点在它外沿的
+    // 哪一侧、那条边的高度/坡度/平台最低点"一并交出来。门禁要断言"外沿接得上"，
+    // 就必须读这份，而不是自己再按最近样品算一遍期望值——两套算法一旦分叉，
+    // 量的是 A、建的是 B（AP-11 的"量错对象"就是这么来的）。
+    struct TerrainSample {
+        float height = 0.f;
+        int corridor = -1;        // -1 = 只有作者地形，没有任何样品覆盖
+        bool inside = false;      // true = 走了"平台以内"那支（薄壳）
+        float signedEdge = 0.f;   // 到该样品平台外沿的距离（<0 = 平台内）
+        float edgeLat = 0.f;
+        float edgeDh = 0.f;
+        float slope = 0.f;        // 该侧最外带的坡度（已钳到"只往下"）
+        float lowDh = 0.f;        // 该样品横断面的最低点
+        float blend = 0.f;
+        bool onLeft = false;
+        Vec3 center{};            // 被选中的那个样品的中线位置
+    };
+    TerrainSample TerrainSampleAt(float x, float z) const;
+
     void Render(IRenderer& renderer) const;
 
 private:
@@ -354,12 +373,18 @@ private:
         float edgeDh[2] = {0.f, 0.f};
         float slope[2] = {0.f, 0.f};
         int corridor = 0;
+        // 沿边插值用的邻居（见 TerrainSampleAt）：平台外沿是样品之间的**折线**，
+        // 不是每个样品自己那条无限长的边线。相邻样品的外沿横向位置会变（上赛
+        // d≈2803 上相差 1.1 m），只取最近样品会让地面在两者之间跳一整段。
+        int prev = -1;
+        int next = -1;
+        float prevLen = 0.f;   // 到 prev 的弧长
+        float nextLen = 0.f;   // 到 next 的弧长
     };
 
     // 作者地形高度柱的双线性插值（没有网格时返回 0）。
     float GridHeightAt(float x, float z) const;
     bool hasGrid() const { return gridX_.size() >= 2 && gridZ_.size() >= 2; }
-
     // (x,z) 落在哪个样品的哪一侧、外边多少米。TerrainHeightAt 与 SurfacePointAt
     // 共用它——两处各写一套"最近样品"算法，才会有"门禁量的是 A、网格画的是 B"。
     struct GroundLoc {
