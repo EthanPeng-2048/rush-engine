@@ -478,6 +478,14 @@ void Track::Tessellate() {
                 const Vec3 dd = OnSample(s1, cur.lateral[k + 1], cur.dh[k + 1]);
                 const Vec3 lateralVec = b - a;
                 if (LengthSq(lateralVec) < 1e-8f) continue;
+                // 带被剖面渐变压成一条线时（维修区入口的楔形、行车道边界收窄到零），
+                // 这一段的四个角几乎共线，三角形没有面积、法线是噪声——实测
+                // test_circuit 有 1 mm 宽的带，其碰撞三角形法线偏离解析面 9.7°。
+                // 1 cm 以下的带不是路面，不生成格子：相邻的带各自覆盖自己的区间，
+                // 所以这里不留洞（留洞的是"路段中间丢一整段"，不是这种收尖）。
+                // 只在**两端**都窄时丢：一端宽一端窄的楔形是合法四边形。
+                constexpr float kMinCellWidth = 0.01f;   // m
+                if (std::max(Length(lateralVec), Length(dd - cc)) < kMinCellWidth) continue;
                 Vec3 normal = Normalize(Cross(lateralVec, cc - a));
                 if (normal.y < 0.f) normal = -normal;
                 if (LengthSq(normal) < 1e-8f) normal = kUp;

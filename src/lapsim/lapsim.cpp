@@ -168,6 +168,46 @@ std::vector<char> BuildLowDragMask(const CarSpec& spec, const Track& track, int 
 
 }  // namespace
 
+rush::Result<std::vector<LapReference>> LoadLapReference(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        EX_FAIL("lapsim: cannot open lap reference '" + path + "'");
+    }
+    std::vector<LapReference> out;
+    std::string line;
+    int lineNo = 0;
+    while (std::getline(in, line)) {
+        ++lineNo;
+        if (lineNo == 1) line = StripBom(std::move(line));
+        if (IsBlankOrComment(line)) continue;
+        const std::vector<std::string> f = SplitCsvLine(line);
+        if (f.size() < 4) {
+            EX_FAIL("lapsim: " + path + ":" + std::to_string(lineNo) +
+                    " needs 'season,window_lo_s,window_hi_s,pole_s'");
+        }
+        LapReference r;
+        r.season = f[0];
+        r.windowLo = std::strtof(f[1].c_str(), nullptr);
+        r.windowHi = std::strtof(f[2].c_str(), nullptr);
+        r.pole = std::strtof(f[3].c_str(), nullptr);
+        if (r.season.empty()) {
+            EX_FAIL("lapsim: " + path + ":" + std::to_string(lineNo) + " has an empty season");
+        }
+        if (!(r.pole > 1.f) || !(r.windowLo > 1.f) || !(r.windowHi > r.windowLo)) {
+            EX_FAIL("lapsim: " + path + ":" + std::to_string(lineNo) +
+                    " has a bad window (need 1 < lo < hi and pole > 1)");
+        }
+        for (const LapReference& prev : out) {
+            if (prev.season == r.season) {
+                EX_FAIL("lapsim: " + path + ": season '" + r.season + "' appears twice");
+            }
+        }
+        out.push_back(r);
+    }
+    if (out.empty()) EX_FAIL("lapsim: " + path + " has no rows");
+    return out;
+}
+
 rush::Result<CarSpec> LoadCarSpec(const std::string& path, std::vector<std::string>* seenKeys) {
     std::ifstream in(path);
     if (!in) {

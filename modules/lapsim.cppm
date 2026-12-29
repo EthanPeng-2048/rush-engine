@@ -116,6 +116,20 @@ struct LapSimResult {
     std::vector<LapSimSegment> profile;   // 完整剖面，门禁/调试用
 };
 
+// 一条"这台车在这条赛道上的真实圈速"记录，来自 assets/maps/<map>/lap_reference.csv。
+// 它是**门禁阈值**，不是物理输入：模型跑出来的圈速要和它比。放在地图里是因为
+// 杆位是"赛道 × 赛季"的事实，不属于 CarSpec（那份文件只描述车）。
+struct LapReference {
+    std::string season;   // "2025" / "2026"，与 assets/cars/<season>.csv 同名
+    float windowLo = 0.f; // s，窗口下沿
+    float windowHi = 0.f; // s，窗口上沿
+    float pole = 0.f;     // s，真车杆位（报告里打 err）
+};
+
+// 读 `assets/maps/<map>/lap_reference.csv`。缺文件、缺列、重复赛季一律报错：
+// 没有标尺就不能声称"标定过"（AP-10，静默用默认值等于没标定）。
+[[nodiscard]] rush::Result<std::vector<LapReference>> LoadLapReference(const std::string& path);
+
 // 读一份 CarSpec。字段名与 assets/cars/README.md 的表一致；未知字段报错（拼错
 // 的名字不许静默变成默认值 —— 那等于用旧数据跑新模型）。
 // seenKeys：可选出参，带回本文件里真的出现过的字段名。桥接层用它对"CSV 里没写的
