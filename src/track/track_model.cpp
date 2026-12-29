@@ -192,6 +192,9 @@ void Track::Resample(const MapData& map, float spacing) {
         // 定（step = 2*sqrt(2*R*sagitta)），直道仍然用 spacing 上限。
         constexpr float kSagitta = 0.01f;   // m
         constexpr float kMinStep = 1.5f;    // m，别让急弯把样品数炸掉
+        // 剖面场预算允许的最小步长。它只是防坏数据的兜底，**不是**预算的一部分：
+        // 取 0.1 m 时上赛最紧的一段（维修区入口楔形）由预算自己定步长。
+        constexpr float kMinSampleStep = 0.1f;
         std::vector<float> denseCurv(dense.size(), 0.f);
         for (size_t k = 1; k + 1 < dense.size(); ++k) {
             const Vec3 f0 = dense[k] - dense[k - 1];
@@ -290,15 +293,19 @@ void Track::Resample(const MapData& map, float spacing) {
             }
             // 剖面场比路形变得快的地方（倾角/路拱/路缘/缓冲落差的渐变段）按它自己
             // 的上限来；预算给 kChordError 的一半，另一半留给细分的扭转误差，
-            // 两者相加才是门禁核对的"真曲面 vs 碰撞面"。0.5 m 下限只是防坏数据。
-            step = std::min(step, std::max(profileSpacing(target), 0.5f));
+            // 两者相加才是门禁核对的"真曲面 vs 碰撞面"。
+            // 下限从 0.5 m 收到 kMinSampleStep：0.5 m 那条地板原本自称"只防坏数据"，
+            // 实测它才是**压住预算的那一个** —— 上赛 d≈529 m 的维修区入口楔形上
+            // 剖面预算要求小于 0.5 m 的步长，地板把步长抬回 0.5 m，于是碰撞面离
+            // 解析剖面 12.9 mm（门禁预算 5 mm，`ride: chord budget` 红）。
+            step = std::min(step, std::max(profileSpacing(target), kMinSampleStep));
             // 这一步还可能**跨过关键帧边界**落进更陡的区间，而预算是在起点查的：
             // 作者源里成对的"平台关键帧"（2°→2°、4°→4°）让这一段 ΔP=0、预算无穷，
             // 于是 3 m 的大步长直接跨进 2°→4° 的起点，那一段的曲率被一个步长截断。
             // 实测：T1 的 2°→4° 起点解析曲面差 8.6 mm（预算 5 mm），细分片数被迫
             // 翻倍也压不下去——因为错在采样，不在细分。所以取两端预算的最小值。
             const float nextBudget = profileSpacing(target + step);
-            if (nextBudget < step) step = std::max(nextBudget, 0.5f);
+            if (nextBudget < step) step = std::max(nextBudget, kMinSampleStep);
             target += step;
         }
         if (outSamples.size() < 3) continue;
