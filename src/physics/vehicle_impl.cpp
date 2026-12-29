@@ -152,7 +152,7 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
         return out;
     }
 
-    const float vRef = std::max(std::fabs(vLong), 2.f);
+    const float vRef = std::max(std::fabs(vLong), params_.slipDenomFloor);
 
     // --- Lateral: transient slip angle (relaxation length) ---------------
     const float alphaTarget = std::atan2(vLat, std::max(std::fabs(vLong), 2.f));
@@ -165,28 +165,46 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
     const float peak = params_.D0 * params_.Fz0 *
                        std::pow(std::max(loadRatio, 1e-3f), params_.loadExp) * GripMultiplier();
 
-    const float shapeY = Shape(params_.By, params_.C, params_.E, tanA);
+    // 归一化曲线（σ 或 κ 或 tanα 通用）：返回 [-1,1] 的力占比。奇函数。
+    const float By = params_.By;
+    const float C = params_.C;
+    const float E = params_.E;
+    auto curve = [By, C, E](float s) { return Shape(By, C, E, s); };
+    // 曲线在 s=0 处的斜率 = B·C（sin(C·atan(Bs)) 对 s 求导在 0 处）。
+    const float curveSlope0 = By * C;
 
-    // --- Longitudinal: implicit wheel-spin dynamics ----------------------
-    //   Iw*domega = Tdrive - Tbrake - Fx*r,  Fx ~ kStiff*peak*kappa.
-    // Backward Euler yields an unconditionally stable contact damper:
-    //   Fx = dv / (vRef/(cap*kStiff) + dt*r^2/Iw)
-    // Slaved wheels use the commanded spin speed (crank through the gear);
-    // the Iw term then acts as mild driveline compliance/damping.
+    // --- Combined slip: 合成滑移 σ 上的一条曲线（相似法）--------------------
+    // 力的方向沿**滑移方向**、模长由**同一条**曲线给出。纯侧滑（κ=0）时
+    // σ=|tanα| 且曲线是奇函数，于是 Fy 与旧实现逐位同值 —— 侧向的标定不动，
+    // 差异只出现在纵向与组合滑移（docs/tyre-model-v2.md §3.1/§4）。
+    //
+    // 纵向滑移由**隐式**轮速解给出（半隐式 Newton 一步）：
+    //   κ* = κ_free − c·Fx(κ*),  c = dt·r²/(Iw·vRef)
+    //   Fx(κ*) ≈ Fx(κ_free) + k·(κ*−κ_free)  ⇒  κ* = (κ_free + c·(k·κ_free − Fx(κ_free)))/(1 + c·k)
+    // 分母在峰后（k<0）钳到 0.25 保稳。旧实现用的是"接触阻尼器"近似，力 ∝ 速度
+    // 残差、没有峰值滑移率，深滑移不掉力、零速附近还会形成极限环。
     const float spinSign = std::fabs(omegaEff) > 0.5f ? Signf(omegaEff) : Signf(vLong + 1e-3f);
     const float omegaFree = slaved ? omegaEff
                                    : omega_ + dt * (driveForce * r - brakeForce * r * spinSign) / Iw;
-    const float dv = omegaFree * r - vLong;
-    const float kappaFree = dv / vRef;
+    const float kappaFree = (omegaFree * r - vLong) / vRef;
 
-    // Friction ellipse: lateral usage eats longitudinal capacity; deep slip
-    // rounds the peak off (a sliding tire loses ~20% of peak).
-    const float latUse = std::fabs(shapeY);
-    float longCap = peak * std::sqrt(std::max(0.12f, 1.f - 0.85f * latUse * latUse));
-    longCap *= 1.f - 0.23f * Clampf((std::fabs(kappaFree) - 0.18f) / 0.67f, 0.f, 1.f);
+    // 隐式求 κ*：κ* = κ_free − c·Fx(κ*)（c = dt·r²/(Iw·vRef)）。用**割线**刚度
+    // k_s = |Fx(κ_free)/κ_free| 做一步 Newton —— 不能用 s=0 处的曲线斜率，
+    // 那会在深度滑移处外推出"力几乎归零"的假象（本改动的第一版就是这么错的）。
+    // 物理含义：轮子转动惯量限制了这一帧能建立多少力，所以低滑移区力会随
+    // vRef 变小而被惯性限住 —— 这正是 ABS 存在的理由。
+    const float cImp = dt * r * r / (Iw * vRef);
+    const float fFreeMag = peak * curve(std::fabs(kappaFree));
+    const float kSecant = std::fabs(kappaFree) > 1e-4f ? fFreeMag / std::fabs(kappaFree)
+                                                       : peak * curveSlope0;
+    const float fFreeSigned = kappaFree < 0.f ? -fFreeMag : fFreeMag;
+    const float kappaStar =
+        kappaFree - cImp * fFreeSigned / std::max(0.25f, 1.f + cImp * kSecant);
 
-    float fx = dv / (vRef / (longCap * params_.kStiff) + dt * r * r / Iw);
-    fx = Clampf(fx, -longCap, longCap);
+    // 合成滑移与力：模长走同一条曲线，方向沿滑移方向（摩擦圆）。
+    const float sigma = std::sqrt(kappaStar * kappaStar + tanA * tanA);
+    const float fMag = peak * curve(sigma);
+    const float fx = sigma > 1e-6f ? fMag * (kappaStar / sigma) : 0.f;
 
     if (!slaved) {
         omega_ = omegaFree - dt * fx * r / Iw;
@@ -201,15 +219,12 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
     // wheels that is the commanded crank speed, not the stale internal spin
     // (which would read a permanent lock). TCS/ESC/ABS consume this.
     const float kappa = (omegaEff * r - vLong) / vRef;
+    const float latDir = sigma > 1e-6f ? tanA / sigma : 0.f;
 
     // --- Lateral force ---------------------------------------------------
-    // Longitudinal slip also bleeds lateral grip (combined slip). Force
-    // along `right` (+X chassis = geometric left): it opposes vLat and the
-    // camber thrust acts toward the wheel-top lean (geometric right is -).
-    const float slipBleed = 1.f - 0.55f * Clampf((std::fabs(kappa) - 0.15f) / 0.7f, 0.f, 1.f);
-    float fyMax = peak * std::sqrt(std::max(0.11f, 1.f - 0.92f * (fx / peak) * (fx / peak)));
-    fyMax *= slipBleed;
-    float fyLat = -fyMax * shapeY - params_.camberCoef * verticalLoad * camberLean;
+    // 同一条曲线的侧向分量（−F·sinθ）。力沿 `right`（+X 底盘 = 几何左），所以它
+    // 反抗 vLat；camber 推力朝向轮顶倾倒方向。纯侧滑时与旧实现恒等。
+    float fyLat = -fMag * latDir - params_.camberCoef * verticalLoad * camberLean;
     fyLat = Clampf(fyLat, -1.15f * peak, 1.15f * peak);
 
     out.force = forward * fx + right * fyLat;

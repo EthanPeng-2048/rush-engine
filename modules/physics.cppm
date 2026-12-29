@@ -435,9 +435,15 @@ rush::EventBus<ContactEvent>& CollisionBus();
 class TireModel {
 public:
     struct Params {
-        // Longitudinal: force = clamp(kStiff * peak * kappa, +/- peak), with
-        // the implicit contact damper below. Peak near kappa ~ 1/kStiff.
+        // 纵向隐式求解用的**滑移刚度**（N per unit slip 的线性段斜率 / peak）。
+        // 力本身由曲线（By/C/E）给出，峰值位置也由曲线决定；这个数只定义
+        // "亚峰值区随滑移涨多快"，供隐式滑移解用。
         float kStiff = 11.f;
+
+        // 滑移率分母地板 [m/s]：低于它 κ 不再"真实"。旧值 2.0（7.2 km/h）让 ABS/TC
+        // 在低速段拿到无意义的滑移；0.5 仍保数值，但已进入真的会走的速度区间
+        // （docs/tyre-model-v2.md §3.2）。
+        float slipDenomFloor = 0.5f;
 
         // Lateral Magic Formula: D0*Fz0*(Fz/Fz0)^n *
         //   sin(C*atan(By*s - E*(By*s - atan(By*s)))),  s = tan(alpha)
