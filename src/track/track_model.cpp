@@ -953,9 +953,31 @@ Track::TerrainSample Track::TerrainSampleAt(float x, float z) const {
     // 读到 0.386 m 的"台阶"就是这么来的）。
     const TerrainRef* covering[64];
     int coveringCount = 0;
+    // cover 缝的兜底：桶内**中心最近**的样品（不做 cover 判定）。侧向 45 m 外的
+    // 点，沿轴零点可能落在相邻两样品之间、两者的 |along| 都略超 cover（实测
+    // 1.62/1.27 vs 1.12），整格候选全灭时 TerrainSampleAt 会掉回纯网格，与
+    // 1 m 外还在走外延的邻居差 0.17 m（ground: follows 0.098 → 需要 ≤0.05）。
+    // 最近样品不会是注释里防的"几百米外直道样品"（那种中心距离更远），高度也
+    // 走同一条外延公式，与邻点连续。
+    const TerrainRef* nearestAny = nullptr;
+    float nearestAnyD2 = 1e30f;
+    float nearestAnyE = 0.f;
+    float nearestAnyAbs = 0.f;
+    bool nearestAnyLeft = false;
     auto consider = [&](const TerrainRef& r) {
         if (!(r.reach > 0.f)) return;
         const Vec3 delta{x - r.position.x, 0.f, z - r.position.z};
+        const float d2 = delta.x * delta.x + delta.z * delta.z;
+        if (d2 < nearestAnyD2) {
+            const float lat0 = Dot(delta, r.right);
+            const float abs0 = std::fabs(lat0);
+            const float e0 = abs0 - std::fabs(r.edgeLat[lat0 < 0.f ? 0 : 1]);
+            nearestAnyD2 = d2;
+            nearestAny = &r;
+            nearestAnyE = e0;
+            nearestAnyAbs = abs0;
+            nearestAnyLeft = lat0 < 0.f;
+        }
         // 只比横向偏移是不够的：直道上几百米外的样品横向偏移也是 0，它会把整张
         // 地图的最低平台当成这里的天花板（实测把 5 m 高架旁边的地面压到 -0.12 m）。
         if (std::fabs(Dot(delta, r.forward)) > r.cover) return;
@@ -987,6 +1009,14 @@ Track::TerrainSample Track::TerrainSampleAt(float x, float z) const {
         }
     } else {
         for (const TerrainRef& r : terrainRefs_) consider(r);
+    }
+
+    // cover 缝兜底：采纳中心最近的样品，走正常外延路径（不掉纯网格）。
+    if (!near && nearestAny) {
+        near = nearestAny;
+        nearSigned = nearestAnyE;
+        nearAbs = nearestAnyAbs;
+        nearLeft = nearestAnyLeft;
     }
 
     if (!near) {

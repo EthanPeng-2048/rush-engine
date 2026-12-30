@@ -83,8 +83,14 @@ private:
 //--------------------------------------------------------------------------------------------------
 // rpcHeap
 //--------------------------------------------------------------------------------------------------
-// 20 MB heap size, change as necessary
-const i32 rpck_heapSize = 1024 * 1024 * 20;
+// 128 MB heap. The original 20 MB (vendored default) is below what one dense map
+// needs: wall strips expand to one static body+box per resampled segment
+// (shanghai_intl at 0.5 m author knots: 4 strips ≈ 41k segments ≈ 21 MB of
+// rpcBody+rpcBox alone), so Allocate returned NULL and rpcScene::CreateBody
+// placement-new'd onto it — 0xC0000005 at a fixed offset, no output.
+// Derivation: Σ(segments) × (sizeof(rpcBody)+sizeof(rpcBox)) ≈ 41k × ~500 B
+// ≈ 21 MB; ×6 headroom for denser maps / more strips / car bodies.
+const i32 rpck_heapSize = 1024 * 1024 * 128;
 const i32 rpck_heapInitialCapacity = 1024;
 
 // Operates on first fit basis in attempt to improve cache coherency

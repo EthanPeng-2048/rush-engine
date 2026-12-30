@@ -2,6 +2,7 @@ module;
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <vector>
 
 module rush.engine.track;
@@ -93,8 +94,9 @@ BoxFrame FrameOf(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d) {
 }
 
 // 墙：同一副朝向，但盒子从 footprint **往上**长 height（底面压在路面外沿上）。
-void EmitWall(IPhysicsWorld& world, const Material& mat, const BoxFrame& f, float height) {
-    if (!f.valid) return;
+// 返回 false = CreateBody 失败（物理堆耗尽等）——调用方汇总上报，不许静默丢墙。
+bool EmitWall(IPhysicsWorld& world, const Material& mat, const BoxFrame& f, float height) {
+    if (!f.valid) return true;
     const float h = std::max(height, 0.05f);
     BodyDesc body;
     body.mass = 0.f;
@@ -104,7 +106,9 @@ void EmitWall(IPhysicsWorld& world, const Material& mat, const BoxFrame& f, floa
     body.transform.position = f.topCenter + f.n * (0.5f * h);
     body.transform.rotation = QuatFromBasis(f.x, f.n, f.z);
     body.halfExtents = {f.halfX, 0.5f * h, f.halfZ};
-    (void)world.CreateBody(body);
+    auto id = world.CreateBody(body);
+    if (!id) return false;
+    return true;
 }
 
 }  // namespace
@@ -280,6 +284,7 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
     }
 
     // ---- 3) 墙/护栏：与网格同一份 WallStrip，逐段一个竖直盒 ----
+    int wallBodyFailures = 0;
     for (const WallStrip& strip : wallStrips_) {
         const int ci = strip.corridor;
         if (ci < 0 || static_cast<size_t>(ci) >= corridors_.size()) continue;
@@ -306,8 +311,14 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
             const Vec3 b = OnSample(c.samples[k], innerA + sign * strip.thickness, pa.dh[edgeIndex]);
             const Vec3 cc = OnSample(c.samples[j], innerB, pb.dh[edgeIndex]);
             const Vec3 dd = OnSample(c.samples[j], innerB + sign * strip.thickness, pb.dh[edgeIndex]);
-            EmitWall(world, mat, FrameOf(a, b, cc, dd), strip.height);
+            if (!EmitWall(world, mat, FrameOf(a, b, cc, dd), strip.height)) ++wallBodyFailures;
         }
+    }
+    if (wallBodyFailures > 0) {
+        std::fprintf(stderr,
+                     "[collision] FAIL: %d wall bodies could not be created "
+                     "(physics heap exhausted?)\n",
+                     wallBodyFailures);
     }
 }
 

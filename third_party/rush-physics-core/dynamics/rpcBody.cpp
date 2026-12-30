@@ -101,6 +101,8 @@ const rpcBox* rpcBody::AddBox( const rpcBoxDef& def )
 {
 	rpcAABB aabb;
 	rpcBox* box = (rpcBox*)m_scene->m_heap.Allocate( sizeof( rpcBox ) );
+	if ( !box )
+		return NULL;
 	box->local = def.m_tx;
 	box->e = def.m_e;
 	box->next = m_boxes;

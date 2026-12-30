@@ -657,6 +657,10 @@ void rpcScene::SyncAndFind( bool detect )
 rpcBody* rpcScene::CreateBody( const rpcBodyDef& def )
 {
 	rpcBody* body = (rpcBody*)m_heap.Allocate( sizeof( rpcBody ) );
+	// Heap exhausted: never placement-new onto NULL (that was the dense-map
+	// 0xC0000005). Callers (rpc_impl) already treat NULL as a hard error.
+	if ( !body )
+		return NULL;
 	new (body) rpcBody( def, this );
 
 	// Add body to scene bodyList
