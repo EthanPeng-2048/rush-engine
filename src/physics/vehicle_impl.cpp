@@ -147,7 +147,9 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
     const float vLong = Dot(contactVelocity, forward);
     const float vLat = Dot(contactVelocity, right);
 
-    const float omegaEff = slaved ? omegaCommanded : omega_;
+    // Spin at substep entry, i.e. the state the implicit solve starts from. It is
+    // NOT what this substep ends up running at — see `omegaReport` below.
+    const float omegaEntry = slaved ? omegaCommanded : omega_;
 
     // Airborne: spin the wheel from drive/brake torque alone (no ground force).
     // Slaved wheels keep the commanded crank speed (rigid driveline).
@@ -192,10 +194,10 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
     //   Fx(κ*) ≈ Fx(κ_free) + k·(κ*−κ_free)  ⇒  κ* = (κ_free + c·(k·κ_free − Fx(κ_free)))/(1 + c·k)
     // 分母在峰后（k<0）钳到 0.25 保稳。旧实现用的是"接触阻尼器"近似，力 ∝ 速度
     // 残差、没有峰值滑移率，深滑移不掉力、零速附近还会形成极限环。
-    const float spinSign = std::fabs(omegaEff) > 0.5f ? Signf(omegaEff) : Signf(vLong + 1e-3f);
+    const float spinSign = std::fabs(omegaEntry) > 0.5f ? Signf(omegaEntry) : Signf(vLong + 1e-3f);
     // 滚阻与刹车都抵抗转动，力矩项同号；但**只有刹车**能触发下面的握住分支。
     const float omegaFree =
-        slaved ? omegaEff
+        slaved ? omegaEntry
                : omega_ + dt * (driveForce * r - (brakeForce + rollResistForce) * r * spinSign) / Iw;
     const float kappaFree = (omegaFree * r - vLong) / vRef;
 
@@ -255,10 +257,24 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
         }
     }
 
-    // Reported slip must use the wheel speed actually in effect: for slaved
-    // wheels that is the commanded crank speed, not the stale internal spin
-    // (which would read a permanent lock). TCS/ESC/ABS consume this.
-    const float kappa = (omegaEff * r - vLong) / vRef;
+    // Slip from the wheel speed that actually runs **this substep**. For a free
+    // wheel that is the post-branch `omega_` — the lock branch above pins it to 0
+    // and re-solves the force at κ = −vLong/vRef, so the report has to follow it in
+    // the same substep. For slaved wheels it is the commanded crank speed, not the
+    // stale internal spin (which would read a permanent lock). TCS/ESC/ABS consume
+    // this. Reporting the entry-substep spin instead left the lock one substep
+    // behind the force, and ABS reads state a substep later still, so a locking
+    // wheel was reported as turning for ~8.3 ms (docs/tyre-model-v2.md §6.5/§6.6).
+    const float omegaReport = slaved ? omegaCommanded : omega_;
+    const float kappa = (omegaReport * r - vLong) / vRef;
+
+    // Dissipation below stays on the entry sample (`omegaEntry`) — the left
+    // endpoint of this substep's sliding integral, exactly as before. The two
+    // samples differ by one substep of change everywhere and only disagree outright
+    // at the substep that enters the lock branch, so re-pointing wear at the
+    // realized slip buys O(dt) and walks 19 baseline metrics through wear→grip
+    // (measured, §6.6).
+    const float kappaEntry = (omegaEntry * r - vLong) / vRef;
 
     out.force = forward * contact.fx + right * contact.fy;
 
@@ -269,10 +285,10 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
     out.alignMoment = -contact.fy * casterTrail;
 
     // Wear accrues from sliding dissipation.
-    const float sliding = std::fabs(vLong * kappa) + std::fabs(vLat * tanA);
+    const float sliding = std::fabs(vLong * kappaEntry) + std::fabs(vLat * tanA);
     out.slipRatio = kappa;
     out.slipAngleDeg = alpha_ * kRadToDeg;
-    out.slipMagnitude = std::sqrt(kappa * kappa + tanA * tanA);
+    out.slipMagnitude = std::sqrt(kappaEntry * kappaEntry + tanA * tanA);
     out.wearDelta = params_.wearRate * sliding * dt * (out.slipMagnitude > 0.35f ? 3.f : 1.f);
     wear_ = Clampf(wear_ + out.wearDelta, 0.f, 1.f);
 
