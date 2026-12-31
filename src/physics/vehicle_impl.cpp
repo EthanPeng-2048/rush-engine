@@ -761,14 +761,29 @@ DriverAssistance::Output DriverAssistance::Step(const CarInput& intent, const Ca
     }
 
     // ABS: release brake pressure per wheel on lock-up.
+    //
+    // 泄压起点 = 倍数 × 该轴轮胎曲线的峰值滑移率（TireModel::Params::PeakSlipRatio），
+    // 全仓只有这一处定义。旧写法是两个绝对常量（Sport 0.18 / Full 0.115），那是"力随
+    // dv 涨到上限为止"的旧模型的遗产：现行曲线的峰值在 κ≈0.13，0.18 已经滑过峰值
+    // 40%，等于让轮子先滑进深滑移区再救（docs/feel-metrics.md §6 O-2 补正四）。
+    //
+    // 泄压律的比例带**不是自由常量**：滑移率在 ω=0 时就是 κ = −v/vRef，而 vRef 取
+    // |v|（高于 slipDenomFloor 时），所以锁死滑移率恒为 1。于是"从泄压起点到锁死"的
+    // 剩余区间就是这条律的自然比例带 —— 轮子锁死那一刻正好用满 absMaxRelease，中间
+    // 按线性给压。这样泄压速率由曲线的峰值位置唯一决定，没有第三个可调数。
     if (params_.absLevel != AssistLevel::Off) {
-        const float thresh =
-            (params_.absLevel == AssistLevel::Full) ? params_.absThreshFull : params_.absThreshSport;
+        const float peakMultiple = (params_.absLevel == AssistLevel::Full)
+                                       ? params_.absPeakSlipFull
+                                       : params_.absPeakSlipSport;
         for (int i = 0; i < 4; ++i) {
+            const float thresh = peakMultiple * (i < 2 ? p.frontTire.PeakSlipRatio()
+                                                       : p.rearTire.PeakSlipRatio());
+            // band = 距锁死还剩多少滑移率；thresh 已越过锁死（不可能）时不泄压。
+            const float band = 1.f - thresh;
+            const float excess = -wheels[i].slipRatio - thresh;
             const float release =
-                (wheels[i].slipRatio < -thresh)
-                    ? Clampf((-wheels[i].slipRatio - thresh) * params_.absReleaseGain, 0.f,
-                             params_.absMaxRelease)
+                (excess > 0.f && band > 0.f)
+                    ? Clampf(excess / band, 0.f, 1.f) * params_.absMaxRelease
                     : 0.f;
             out.absBrakeScale[i] = 1.f - release;
         }

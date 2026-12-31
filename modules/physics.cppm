@@ -609,6 +609,20 @@ public:
             p.relaxLength = 0.45f;
             return p;
         }
+
+        // 这条曲线的峰值滑移率（归一化形状 sin(C·atan(By·s)) 取到 1 的位置）。
+        //
+        // 推导：形状在 sin 的自变量 C·atan(By·s) = π/2 时取峰，反解得
+        //   s_peak = tan(π/(2C)) / By.
+        // 与 Shape() 顶部那句 "peak at s ~ tan(pi/(2C))/By" 是同一个式子，这里只是
+        // 把它做成函数，好让消费者（ABS 的泄压起点）自己算，而不是各自抄一份常量
+        // （never-again AP-01 的双源）。C 由峰值滑移角标定、By 由峰值位置标定，
+        // 所以这个数**跟着曲线走**：改曲线参数，门限自动跟着改。
+        //
+        // 注意：这里的 s 是滑移的自变量本身（纵向是 κ、横向是 tanα），峰值位置
+        // 因此是 κ_peak 而不是 α_peak。E（曲率因子）不改变峰值**位置**的闭式解，
+        // 只改变峰后的形状；仓内横向 6.5–7.5° 的标定就是按这个闭式算的。
+        float PeakSlipRatio() const { return std::tan(kPi / (2.f * C)) / By; }
     };
 
     struct Output {
@@ -925,9 +939,20 @@ struct DriverAssistanceParams {
     float tcBudgetReserveSport = 1.10f;
 
     // ABS
-    float absThreshFull = 0.115f;
-    float absThreshSport = 0.18f;
-    float absReleaseGain = 6.f;
+    //
+    // 泄压起点不再是绝对滑移率常量（旧值 Sport 0.18 / Full 0.115），而是**轮胎曲线
+    // 峰值滑移率的倍数**：门限 = 倍数 × TireModel::Params::PeakSlipRatio()，逐轮取
+    // 该轴自己的曲线（前 By=18 / 后 By=20，见 Front()/Rear()）。
+    //
+    // 为什么是这两个倍数：曲线在 κ_peak 之前力单调上涨、之后（真实轮胎）开始掉。
+    // 泄压太早 = 把还能用的制动压力扔掉；太晚 = 轮子已经滑过峰值才救。所以
+    //   · Sport 1.3 —— 峰值稍后一点才泄压，把峰值区整段用满（跑得快，代价是深滑移
+    //     时前轮侧向余量小，要玩家自己收油/回方向）；
+    //   · Full  1.0 —— 一到峰值就泄压，侧向余量保得最足（保稳）。
+    // 两者同一条泄压律、只差一个倍数，所以"Full 比 Sport 更早介入"是结构保证的。
+    float absPeakSlipSport = 1.3f;
+    float absPeakSlipFull = 1.0f;
+    // 满锁死时允许泄掉的比例（阀门权限）。0.91 = 最多把制动请求压到 9%。
     float absMaxRelease = 0.91f;
 
     // ESC
@@ -961,7 +986,10 @@ struct DriverControlsParams {
     float oversteerBeta = 0.06f;
     float oversteerBetaDeep = 0.18f;
     float counterSteerMinSpeed = 6.f;
-    AssistLevel steerLevel = AssistLevel::Full;
+    // 默认 Sport：Full 的反打上限 0.85 行程会把玩家该做的救车接过去
+    // （docs/feel-metrics.md §6 O-2 补正四的 A/B）。与 game/AssistLevels.h 的默认档
+    // 一致 —— 那一个是游戏侧真源，这里是引擎侧的出厂值，两处必须同档。
+    AssistLevel steerLevel = AssistLevel::Sport;
 };
 
 // Complete parameter set for one car. Defaults approximate a 2026-spec F1
