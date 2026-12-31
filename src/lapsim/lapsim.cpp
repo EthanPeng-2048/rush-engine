@@ -298,7 +298,7 @@ VehicleParams VehicleParamsForSeason(const std::string& season, const VehiclePar
                     static_cast<double>(p.mass), static_cast<double>(p.aero.downforceArea),
                     static_cast<double>(p.aero.dragArea),
                     static_cast<double>(p.frontTire.D0), static_cast<double>(p.frontTire.Fz0),
-                    static_cast<double>(1.f - p.frontTire.loadExp),
+                    static_cast<double>(TireLaw::CsvFromLoadExp(p.frontTire.loadExp)),
                     static_cast<double>(p.engine.peakRpm),
                     static_cast<double>(p.engine.maxTorque),
                     static_cast<double>(p.gearbox.brakeForceMax));
@@ -318,8 +318,8 @@ VehicleParams VehicleParamsForSeason(const std::string& season, const VehiclePar
     if (have("wheelbase_mm")) p.wheelbase = s.wheelbase; else missing("wheelbase_mm", p.wheelbase);
 
     // 轮胎：驾驶侧存的是 TireLaw 的参数（physics.cppm），peak = D0·Fz0·(Fz/Fz0)^loadExp，
-    // 有效 μ = D0·(Fz/Fz0)^(loadExp-1)。要复现 CSV 的 μ = μ0·(Fz/Fz0)^-n，力指数存 1-n。
-    // 这是两个口径之间**唯一**的换算，标尺自己也走同一条（SimulateLap 的 TireLaw 构造）。
+    // 有效 μ = D0·(Fz/Fz0)^(loadExp-1)。CSV 的 μ = μ0·(Fz/Fz0)^-n 要换成力指数，换算
+    // 由 TireLaw::LoadExpFromCsv / CsvFromLoadExp 给（报告回退值时用同一条，不手写 1-…）。
     if (have("tyre_mu_peak")) {
         p.frontTire.D0 = s.muPeak;
         p.rearTire.D0 = s.muPeak;
@@ -333,10 +333,10 @@ VehicleParams VehicleParamsForSeason(const std::string& season, const VehiclePar
         missing("tyre_fz_ref_n", p.frontTire.Fz0);
     }
     if (have("tyre_load_exp")) {
-        p.frontTire.loadExp = 1.f - s.loadExp;
-        p.rearTire.loadExp = 1.f - s.loadExp;
+        p.frontTire.loadExp = TireLaw::LoadExpFromCsv(s.loadExp);
+        p.rearTire.loadExp = TireLaw::LoadExpFromCsv(s.loadExp);
     } else {
-        missing("tyre_load_exp", 1.f - p.frontTire.loadExp);
+        missing("tyre_load_exp", TireLaw::CsvFromLoadExp(p.frontTire.loadExp));
     }
 
     if (have("aero_cla_corner")) p.aero.downforceArea = s.claCorner;
@@ -389,7 +389,7 @@ VehicleParams VehicleParamsForSeason(const std::string& season, const VehiclePar
                 "brake %.2f g -> %.0f N\n",
                 season.c_str(), static_cast<double>(p.mass), static_cast<double>(p.wheelbase),
                 static_cast<double>(p.frontTire.D0), static_cast<double>(p.frontTire.Fz0),
-                static_cast<double>(1.f - p.frontTire.loadExp),
+                static_cast<double>(TireLaw::CsvFromLoadExp(p.frontTire.loadExp)),
                 static_cast<double>(p.aero.downforceArea), static_cast<double>(p.aero.dragArea),
                 static_cast<double>(p.engine.maxTorque), static_cast<double>(p.engine.peakRpm),
                 static_cast<double>(p.engine.maxTorque * p.engine.peakRpm * 2.f *
@@ -423,9 +423,9 @@ LapSimResult SimulateLap(const Track& track, const CarSpec& spec, float step,
     }
     const int half = std::max(1, static_cast<int>(std::lround(curvatureHalfWindow / step)));
 
-    // 本车的峰值律：CarSpec 的 (muPeak, fzRef, n) 是 CSV 口径（μ 的指数），
-    // 换算成 TireLaw 只有这一条 —— n = -muExp。构建一次，四处共用。
-    const TireLaw tire = TireLaw::FromMuExp(spec.muPeak, spec.fzRef, -spec.loadExp);
+    // 本车的峰值律：CarSpec 的 (muPeak, fzRef, n) 是 CSV 口径，换算经由 TireLaw 自
+    // 己的 `FromCsv`（n = -muExp，见 LoadExpFromMuExp），这里不写算式。构建一次共用。
+    const TireLaw tire = TireLaw::FromCsv(spec.muPeak, spec.fzRef, spec.loadExp);
 
     // ---- 1. 曲率：±half 两点的切线夹角 / 基线长度（|κ|，只关心半径）----------
     // 位置一律来自 Track::PositionAt（唯一那份中线几何，AP-01）；曲率是速度模型
