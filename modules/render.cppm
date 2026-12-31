@@ -498,11 +498,8 @@ private:
 // 车模外观。两套车是**两份烘好的资产**（`assets/models/cars/*.cvb`），不是两套
 // 代码：本模块只负责把几何放上去，赛季选择由调用方给（见 Vehicle::RenderPose）。
 //
-// 为什么资产是离线烘的：引擎没有 PBR，`DrawMesh` 给一个 mesh 只有一张 albedo
-// 贴图和一份 tint，默认通路是 texture × 顶点色 × tint。源模型的颜色分别存在
-// `baseColorFactor`（2025：8 个纯色，无贴图）和 `baseColorTexture`（2026）里，
-// 直接塞进来要么没颜色，要么被乘两次暗掉。所以颜色在离线阶段烘进顶点色
-// （线性 → sRGB 也在这里做），运行时只上传几何。细节见
+// CVB v2 按部件上传 UV、底色和 ARM。旧版文件保留顶点色与常量粗糙度。
+// 材质编码和轮心约定见
 // tools/make_car_visuals.py 与 assets/models/cars/README.md。
 enum class CarAppearance : std::uint8_t {
     F1_2025 = 0,   // 2025 技术规则外观（默认）

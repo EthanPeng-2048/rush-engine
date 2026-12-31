@@ -675,6 +675,7 @@ void RasterTriangle(Canvas& c, const PVtx& p0, const PVtx& p1, const PVtx& p2, c
             }
             float rgba[4];
             ShadeFragment(c, st, attr, rgba);
+            if (st.tex && rgba[3] < 0.36f) continue;
             c.depth[static_cast<size_t>(index)] = invW;
             StorePixel(c, index, rgba[0], rgba[1], rgba[2], rgba[3]);
         }

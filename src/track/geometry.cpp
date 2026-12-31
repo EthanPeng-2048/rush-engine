@@ -123,6 +123,17 @@ SurfaceTexture LoadSurfaceTexture(IRenderer& renderer, const SurfaceMap& spec) {
         paint.assign(count * 4, 255);
         material.pixels = paint.data();
         for (auto& channel : out.invMean) channel = 1.f;
+    } else if (std::strcmp(spec.materialId, "gravel") != 0) {
+        // Leave tint headroom even for dark scans. A clamped tint on only
+        // the blue channel otherwise turns neutral asphalt brown.
+        paint.resize(count * 4);
+        for (size_t i = 0; i < count * 4; ++i) {
+            const size_t channel = i % 4;
+            paint[i] = channel == 3 ? decoded.pixels[i] : static_cast<uint8_t>(
+                std::min(255.f, decoded.pixels[i] * out.invMean[channel] * 0.55f + 0.5f));
+        }
+        material.pixels = paint.data();
+        for (auto& channel : out.invMean) channel = 1.f / 0.55f;
     }
     out.handle = renderer.CreateTexture(material);
     if (material.normalGL) FreeTexturePixels(material.normalGL);
@@ -208,19 +219,42 @@ void PushQuadColors(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Ve
     PushQuadNColors(chunker, a, b, c, d, n, colors, u0, u1, v0, v1);
 }
 
+// A four-metre precast panel with tie holes, joints and road grime.
+// Same vertex budget and batching as a plain vertical wall.
+TextureHandle PanelTexture(IRenderer& renderer) {
+    constexpr int w = 256, h = 64;
+    std::vector<uint8_t> pixels(w * h * 4, 255);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int dx = std::min(x, w - 1 - x) - 18;
+            const int dy = std::min(y, h - 1 - y) - 14;
+            const int grain = (x * 97 + y * 43 + x * y * 7) % 13;
+            int value = 223 + grain - std::max(0, 16 - y) * 5;
+            if (dx * dx + dy * dy < 5 || x < 2 || y == 0) value = 105;
+            if (y >= 61 || x == 2) value = 250;
+            for (int c = 0; c < 3; ++c) pixels[(y * w + x) * 4 + c] = static_cast<uint8_t>(value);
+        }
+    }
+    TextureData data{};
+    data.width = w;
+    data.height = h;
+    data.pixels = pixels.data();
+    return renderer.CreateTexture(data);
+}
+
 // 竖直面（护栏侧壁），双面绘制。
 void PushWallFace(MeshChunker& chunker, const Vec3& p0, const Vec3& p1, float height,
-                  const Color& color) {
+                  const Color& color, float u0, float u1) {
     const Vec3 up = kUp * height;
     Vec3 outward = Normalize(Cross(p1 - p0, kUp));
     if (LengthSq(outward) < 1e-8f) return;
     chunker.Reserve(8);   // 双面 = 两个四边形
     for (int side = 0; side < 2; ++side) {
         const Vec3 n = side == 0 ? outward : -outward;
-        const uint32_t a = chunker.Push(p0, n, 0.f, 0.f, color);
-        const uint32_t b = chunker.Push(p1, n, 1.f, 0.f, color);
-        const uint32_t c = chunker.Push(p0 + up, n, 0.f, 1.f, color);
-        const uint32_t d = chunker.Push(p1 + up, n, 1.f, 1.f, color);
+        const uint32_t a = chunker.Push(p0, n, u0, 0.f, color);
+        const uint32_t b = chunker.Push(p1, n, u1, 0.f, color);
+        const uint32_t c = chunker.Push(p0 + up, n, u0, 0.99f, color);
+        const uint32_t d = chunker.Push(p1 + up, n, u1, 0.99f, color);
         if (side == 0) {
             chunker.PushTriangle(a, b, c);
             chunker.PushTriangle(b, d, c);
@@ -416,8 +450,10 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             const Vec3 outA = OnSample(c.samples[k], outerA, a.dh[edgeIndex]);
             const Vec3 outB = OnSample(c.samples[j], outerB, b.dh[edgeIndex]);
             const Vec3 top = kUp * strip.height;
-            PushWallFace(barriers, inA, inB, strip.height, color);
-            PushWallFace(barriers, outA, outB, strip.height, color);
+            const float u0 = c.samples[k].distance * 0.25f;
+            const float u1 = j ? c.samples[j].distance * 0.25f : u0 + Length(inB - inA) * 0.25f;
+            PushWallFace(barriers, inA, inB, strip.height, color, u0, u1);
+            PushWallFace(barriers, outA, outB, strip.height, color, u0, u1);
             // 顶面：PushQuad 的约定是"a→b 沿 +right、a→c 沿 +forward"才朝上。墙的
             // 内外方向在一侧恰好是 +right、在另一侧是 -right，所以顶面必须**按横向
             // 从右到左**发（而不是"从内到外"）：否则有一侧的顶面法线朝下，被背面
@@ -427,14 +463,17 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             const Vec3 tb = strip.left ? inA + top : outA + top;
             const Vec3 tc = strip.left ? outB + top : inB + top;
             const Vec3 td = strip.left ? inB + top : outB + top;
-            PushQuad(barriers, ta, tb, tc, td, kUp, color, 0.f, 1.f, 0.f, 1.f);
+            PushQuad(barriers, ta, tb, tc, td, kUp, color, 0.5f, 0.5f, 0.975f, 0.975f);
         }
     }
     upload(strips, kInvalidTexture, false);
     for (size_t i = 0; i < kSurfaceMapCount; ++i) {
         upload(stripsTextured[i], surfaces[i].handle, true);
     }
-    upload(barriers, kInvalidTexture, false);
+    const auto panel = wallStrips_.empty() ? kInvalidTexture : PanelTexture(renderer);
+    if (panel != kInvalidTexture) textures_.push_back(panel);
+    else if (!wallStrips_.empty()) std::fprintf(stderr, "track: wall texture unavailable, using vertex colors\n");
+    upload(barriers, panel, false);
 
     // ---------------- 标线（要素表，V4-P2） ----------------
     // 高度读同一个 BandsAt：倾角/路拱下标线贴在它所在的那块表面上。v3 是沿
@@ -508,7 +547,10 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     // 颜色也来自同一个函数：平台外延那一段用该侧最外带的材质（砂石/草地），
     // 越远越交给远景地形色（terrain.csv 只是看的东西，没有材质语义）。
     if (hasGrid) {
-        const Color scenery{0.20f, 0.42f, 0.20f, 1.f};
+        Color scenery{0.20f, 0.42f, 0.20f, 1.f};
+        for (const auto& mat : materials_) {
+            if (mat.id == "grass") scenery = MaterialColor(mat, 0.f);
+        }
         MeshChunker terrain(kMaxVerts);
         // 草地贴图：地形是整张图上最大的一片"均匀色"，不铺贴图时它就是一块平板。
         // UV 用世界坐标平面投影（x/z 除贴图尺寸）：格子上任意位置的纹素密度都一样，
@@ -535,11 +577,15 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
                 verts[i] = Vec3{x, blendedHeight(x, z), z};
                 const SurfacePoint sp = SurfacePointAt(Vec3{x, 0.f, z}, -1);
                 Color c = scenery;
+                const float growth = std::sin(x * 0.067f + z * 0.023f) *
+                                     std::sin(z * 0.042f - x * 0.017f);
+                c.r *= 1.f + 0.11f * growth;
+                c.g *= 1.f + 0.07f * growth;
                 if (!sp.onProfile && sp.material >= 0 &&
                     static_cast<size_t>(sp.material) < materials_.size()) {
                     const Color apron = MaterialColor(materials_[static_cast<size_t>(sp.material)], 0.f);
                     const float t = sp.blendT;
-                    c = Color{Lerp(apron.r, scenery.r, t), Lerp(apron.g, scenery.g, t),
+                    c = Color{Lerp(apron.r, c.r, t), Lerp(apron.g, c.g, t),
                               Lerp(apron.b, scenery.b, t), 1.f};
                 }
                 // 挂贴图时顶点色退成 tint（= 这里的渐变色 ÷ 贴图平均色），规矩与条带相同。
