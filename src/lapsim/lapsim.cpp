@@ -15,6 +15,7 @@ module rush.engine.lapsim;
 
 import rush.engine.core;
 import rush.engine.track;
+import rush.engine.physics;
 
 // 准静态（QSS）圈速标尺。模型与标定过程写在 docs/lap-sim-model.md：
 //   §3 算法（曲率 → 侧向极限 → 前向/后向传播）
@@ -33,12 +34,15 @@ struct AeroCoeffs {
     float cda = 0.f;
 };
 
-// μ(Fz) = muPeak * (Fz / fzRef)^-loadExp，Fz 用**单轮**载荷（CarSpec 的
-// referenced load 就是静态单轮载荷）。整车侧向/纵向能力 = μ * N_total，
-// 这是把四轮合成一个等效力时的标准做法（docs/lap-sim-model.md §3.1）。
-float MuAt(const CarSpec& spec, float totalNormal) {
-    const float fzWheel = std::max(totalNormal * 0.25f, 1.f);
-    return spec.muPeak * std::pow(fzWheel / spec.fzRef, -spec.loadExp);
+// 整车等效摩擦系数：QSS 只有整车载荷 N，四轮等载 → 单轮载荷 N/4，μ 由 TireLaw
+// 给出（peak 的系数读法）。峰值律本身在 `physics.cppm` 的 TireLaw 里，与驾驶侧
+// 共用同一支 —— 这里不再写第二份公式（docs/lap-sim-model.md §3.2）。
+//
+// 以前这里写的是 μ = muPeak*(Fz/fzRef)^-n，与驾驶侧的 peak = D0*Fz0*(Fz/Fz0)^loadExp
+// 是同一支律的两份抄写，靠 loadExp = 1-n 的约定对齐；现在换算只在下面 TireLaw
+// 的构造处出现一次。
+float MuAt(const TireLaw& law, float totalNormal) {
+    return law.Mu(std::max(totalNormal * 0.25f, 1.f));
 }
 
 AeroCoeffs AeroAt(const CarSpec& spec, bool lowDrag) {
@@ -54,11 +58,12 @@ struct ForwardAx {
     float a = 0.f;         // m/s^2，可用纵向加速度（引擎全力时）
     float thrustN = 0.f;   // N，推力（减阻力之前）
 };
-ForwardAx ForwardAxAt(const CarSpec& spec, float v, float kappa, AeroCoeffs aero, bool boost) {
+ForwardAx ForwardAxAt(const CarSpec& spec, const TireLaw& tire, float v, float kappa,
+                      AeroCoeffs aero, bool boost) {
     const float powerW = (spec.icePowerKw + (boost ? spec.ersDeployKw : 0.f)) * 1000.f;
     const float q = 0.5f * kAirDensity * v * v;
     const float normal = spec.mass * kGravity + q * aero.cla;
-    const float mu = MuAt(spec, normal);
+    const float mu = MuAt(tire, normal);
     const float fMax = mu * normal;
     const float fLat = spec.mass * v * v * kappa;
     const float ellipse = fLat < fMax ? std::sqrt(fMax * fMax - fLat * fLat) : 0.f;
@@ -71,13 +76,13 @@ ForwardAx ForwardAxAt(const CarSpec& spec, float v, float kappa, AeroCoeffs aero
 // 弯道极限：m*v^2*k = mu(N)*N，N = m*g + q*ClA。左边随 v 增、右边也随 v 增
 // （下压力），所以解可能不存在（下压力把侧向"变成免费"）——此时返回上限。
 // 单调性：f(v) = m v^2 k - mu(N) N，在 k 足够大时 f 单调增 → 二分收敛。
-float CornerLimit(const CarSpec& spec, float k, AeroCoeffs aero) {
+float CornerLimit(const CarSpec& spec, const TireLaw& tire, float k, AeroCoeffs aero) {
     if (!(k > 1e-7f)) return kSpeedCapMS;
     const float w = spec.mass * kGravity;
     auto excess = [&](float v) {
         const float q = 0.5f * kAirDensity * v * v;
         const float n = w + q * aero.cla;
-        return spec.mass * v * v * k - MuAt(spec, n) * n;
+        return spec.mass * v * v * k - MuAt(tire, n) * n;
     };
     if (excess(kSpeedCapMS) <= 0.f) return kSpeedCapMS;
     float lo = 1.f, hi = kSpeedCapMS;
@@ -312,8 +317,9 @@ VehicleParams VehicleParamsForSeason(const std::string& season, const VehiclePar
     if (have("mass_kg")) p.mass = s.mass; else missing("mass_kg", p.mass);
     if (have("wheelbase_mm")) p.wheelbase = s.wheelbase; else missing("wheelbase_mm", p.wheelbase);
 
-    // 轮胎：驾驶侧的 peak = D0·Fz0·(Fz/Fz0)^loadExp，有效 μ = D0·(Fz/Fz0)^(loadExp-1)，
-    // 所以要复现 CSV 的 μ = μ0·(Fz/Fz0)^-n，指数必须存 1-n。
+    // 轮胎：驾驶侧存的是 TireLaw 的参数（physics.cppm），peak = D0·Fz0·(Fz/Fz0)^loadExp，
+    // 有效 μ = D0·(Fz/Fz0)^(loadExp-1)。要复现 CSV 的 μ = μ0·(Fz/Fz0)^-n，力指数存 1-n。
+    // 这是两个口径之间**唯一**的换算，标尺自己也走同一条（SimulateLap 的 TireLaw 构造）。
     if (have("tyre_mu_peak")) {
         p.frontTire.D0 = s.muPeak;
         p.rearTire.D0 = s.muPeak;
@@ -417,6 +423,10 @@ LapSimResult SimulateLap(const Track& track, const CarSpec& spec, float step,
     }
     const int half = std::max(1, static_cast<int>(std::lround(curvatureHalfWindow / step)));
 
+    // 本车的峰值律：CarSpec 的 (muPeak, fzRef, n) 是 CSV 口径（μ 的指数），
+    // 换算成 TireLaw 只有这一条 —— n = -muExp。构建一次，四处共用。
+    const TireLaw tire = TireLaw::FromMuExp(spec.muPeak, spec.fzRef, -spec.loadExp);
+
     // ---- 1. 曲率：±half 两点的切线夹角 / 基线长度（|κ|，只关心半径）----------
     // 位置一律来自 Track::PositionAt（唯一那份中线几何，AP-01）；曲率是速度模型
     // 的派生量，不是第二份几何。
@@ -452,7 +462,7 @@ LapSimResult SimulateLap(const Track& track, const CarSpec& spec, float step,
         for (int i = 0; i < n; ++i) {
             const bool low = !lowDrag.empty() && lowDrag[static_cast<size_t>(i)] != 0;
             cap[static_cast<size_t>(i)] =
-                CornerLimit(spec, k[static_cast<size_t>(i)], AeroAt(spec, low));
+                CornerLimit(spec, tire, k[static_cast<size_t>(i)], AeroAt(spec, low));
             speed[static_cast<size_t>(i)] = cap[static_cast<size_t>(i)];
         }
 
@@ -465,7 +475,7 @@ LapSimResult SimulateLap(const Track& track, const CarSpec& spec, float step,
                 const float v = speed[static_cast<size_t>(i)];
                 const bool boost = deploy[static_cast<size_t>(i)] != 0;
                 const float a =
-                    ForwardAxAt(spec, v, k[static_cast<size_t>(i)], AeroAt(spec, low), boost).a;
+                    ForwardAxAt(spec, tire, v, k[static_cast<size_t>(i)], AeroAt(spec, low), boost).a;
                 const float allow =
                     std::min(std::sqrt(std::max(0.f, v * v + 2.f * a * step)), cap[static_cast<size_t>(j)]);
                 if (allow < speed[static_cast<size_t>(j)] - 1e-9f) {
@@ -486,7 +496,7 @@ LapSimResult SimulateLap(const Track& track, const CarSpec& spec, float step,
                 const float v = speed[static_cast<size_t>(j)];
                 const float q = 0.5f * kAirDensity * v * v;
                 const float normal = spec.mass * kGravity + q * aero.cla;
-                const float mu = MuAt(spec, normal);
+                const float mu = MuAt(tire, normal);
                 const float fMax = mu * normal;
                 const float fLat = spec.mass * v * v * k[static_cast<size_t>(j)];
                 const float ellipse = fLat < fMax ? std::sqrt(fMax * fMax - fLat * fLat) : 0.f;
@@ -549,7 +559,7 @@ LapSimResult SimulateLap(const Track& track, const CarSpec& spec, float step,
                 const float q = 0.5f * kAirDensity * v * v;
                 const float normal = spec.mass * kGravity + q * aero.cla;
                 const float traction =
-                    MuAt(spec, normal) * spec.muLonRatio * normal * spec.driveShare;
+                    MuAt(tire, normal) * spec.muLonRatio * normal * spec.driveShare;
                 if (spec.PowerW() / v > traction) continue;   // 抓地受限，电帮不上忙
                 slots.push_back(Slot{v, ersW * (step / v), i});
             }
@@ -586,7 +596,7 @@ LapSimResult SimulateLap(const Track& track, const CarSpec& spec, float step,
         const bool boost = deploy[static_cast<size_t>(i)] != 0;
         const float vRaw = speed[static_cast<size_t>(i)];
         const ForwardAx fwd =
-            ForwardAxAt(spec, vRaw, k[static_cast<size_t>(i)], AeroAt(spec, low), boost);
+            ForwardAxAt(spec, tire, vRaw, k[static_cast<size_t>(i)], AeroAt(spec, low), boost);
         r.profile.push_back(LapSimSegment{static_cast<float>(i) * step, vRaw, low, boost,
                                           fwd.a, fwd.thrustN});
         if (low) ++r.straightModeSamples;

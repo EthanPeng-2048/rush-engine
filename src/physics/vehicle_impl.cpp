@@ -15,12 +15,6 @@ namespace apex {
 
 namespace {
 
-// Normalized Magic Formula shape in [-1, 1]: peak at s ~ tan(pi/(2C))/By.
-float Shape(float stiffness, float shapeC, float e, float s) {
-    const float Bs = stiffness * s;
-    return std::sin(shapeC * std::atan(Bs - e * (Bs - std::atan(Bs))));
-}
-
 // Wheel index convention: 0=FL, 1=FR, 2=RL, 3=RR.
 constexpr int kFrontLeft = 0, kFrontRight = 1, kRearLeft = 2, kRearRight = 3;
 
@@ -114,7 +108,8 @@ std::uint32_t ParamsDigest(const VehicleParams& p, std::uint32_t seed) {
     return h;
 }
 
-TireModel::TireModel(const Params& params) : params_(params) {}
+TireModel::TireModel(const Params& params)
+    : params_(params), law_(TireLaw::FromLoadExp(params.D0, params.Fz0, params.loadExp)) {}
 
 float TireModel::GripMultiplier() const {
     return std::max(params_.minGrip, 1.f - params_.wearGripLoss * wear_);
@@ -160,16 +155,15 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
     alpha_ += (alphaTarget - alpha_) * relaxRate;
     const float tanA = std::tan(alpha_);
 
-    // --- Peak force with load sensitivity --------------------------------
-    const float loadRatio = verticalLoad / params_.Fz0;
-    const float peak = params_.D0 * params_.Fz0 *
-                       std::pow(std::max(loadRatio, 1e-3f), params_.loadExp) * GripMultiplier();
+    // --- Peak force with load sensitivity ---------------------------------
+    // 峰值律来自 TireLaw（physics.cppm）——圈速标尺用的是同一支律，不另写一份。
+    const float peak = law_.PeakForce(verticalLoad) * GripMultiplier();
 
     // 归一化曲线（σ 或 κ 或 tanα 通用）：返回 [-1,1] 的力占比。奇函数。
     const float By = params_.By;
     const float C = params_.C;
     const float E = params_.E;
-    auto curve = [By, C, E](float s) { return Shape(By, C, E, s); };
+    auto curve = [By, C, E](float s) { return TireShape(By, C, E, s); };
     // 曲线在 s=0 处的斜率 = B·C（sin(C·atan(Bs)) 对 s 求导在 0 处）。
     const float curveSlope0 = By * C;
 

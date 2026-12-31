@@ -37,7 +37,9 @@ struct CarSpec {
     float wheelbase = 3.60f;         // m
     float width = 2.00f;             // m
 
-    // 轮胎：μ(Fz) = muPeak * (Fz/fzRef)^-loadExp（单轮载荷，峰值摩擦）
+    // 轮胎：μ(Fz) = muPeak * (Fz/fzRef)^-loadExp（单轮载荷，峰值摩擦）。
+    // 峰值律本身在 `rush.engine.physics` 的 TireLaw 里（驾驶侧与标尺共用同一支）；
+    // 这里的三个数是 CSV 的口径，进模型时换成力指数 loadExp = 1 - n。
     float muPeak = 1.55f;            // –
     float fzRef = 2000.f;            // N，单轮参考载荷
     float loadExp = 0.26f;           // – ，>0 表示载荷越大 μ 越低

@@ -1,4 +1,5 @@
 module;
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <string>
@@ -423,6 +424,88 @@ rush::EventBus<ContactEvent>& CollisionBus();
 
 // --- Vehicle dynamics (P2: moved from game layer) ---
 
+// --- Tire law: 轮胎律的唯一实现（docs/tyre-model-v2.md §3.1）-------------------
+// 轮胎律只有两个量与三个参数，定义只在这一个地方：
+//
+//   peak(Fz) = D0 * Fz0 * (Fz/Fz0)^loadExp                    [N，单轮峰值]
+//   shape(s) = sin(C*atan(By*s - E*(By*s - atan(By*s))))       [-1,1]，奇函数
+//
+// 两侧消费者：
+//   · 驾驶侧 `TireModel::Compute`（每轮力，vehicle_impl.cpp）——峰值与形状都取这里；
+//   · 圈速标尺 `--lap-sim`（准静态点质量，lapsim.cpp）——只要峰值（侧向极限 /
+//     牵引 / 制动 / 电部署都按它算），形状不参与 QSS。
+//
+// 这条抽取之前，同一支律在两边各写了一遍：标尺侧写 μ = μ0·(Fz/Fz0)^-n 再乘载荷，
+// 驾驶侧写 peak = D0·Fz0·(Fz/Fz0)^loadExp，靠 `loadExp = 1 - n` 这个**约定**
+// 对齐。公式两份就是两份行为：改指数、改参考载荷、加载荷下限，都不会互相传导
+// （AP-01 的数值版）。
+//
+// 口径换算只剩一处：CSV/CLI 的 `tyre_load_exp` n 是 **μ** 的指数（n>0 表示载荷
+// 越大 μ 越低），驾驶侧参数存的是 **力** 的指数，两者差 1。这条换算只写在下面
+// 两个工厂里（`FromMuExp` / `FromLoadExp`），调用方不再各写一遍
+// （`lapsim.cpp` 的 `VehicleParamsForSeason` 与 `SimulateLap` 都经由它们）。
+//
+// 载荷比下限只为让 Fz→0 时 pow 有定义；真实轮荷 ~2 kN（比值 ≥ 0.98），这个下限
+// 在物理上永不触发 —— 它不是"补两个表示之间差异"的容差（AP-03）。
+constexpr float kTireMinLoadRatio = 1e-3f;
+
+// 同一支律的**两种读法**，都定义在这里，不散到调用方：
+//   PeakForce(fz) —— 力：peak = D0·Fz0·(Fz/Fz0)^loadExp       [N]
+//   Mu(fz)        —— 系数：μ = D0·(Fz/Fz0)^muExp = peak/fz
+// 两者数学上等价，但**不能互相现算**：peak/fz 或 μ·fz 都要多一次舍入，会把另一侧
+// 的数值路径移动 1 ULP（实测：这种写法会让标尺的 S2 从 30.570 变 30.569）。
+// 驾驶侧要的是力（每轮力积分，不必先除回载荷）；标尺要的是系数（QSS 只有整车载荷
+// N，四轮等载 → Fmax = μ·N）。所以两种读法都留，指数关系只在一处：
+//   loadExp = 1 + muExp
+// 两个工厂各自从**调用方本来的口径**建律，保证那一侧一个舍入都不多：
+//   FromMuExp   —— CSV/CLI 的 n（μ 的指数，n>0 表示载荷越大 μ 越低）→ muExp = -n
+//   FromLoadExp —— 驾驶侧 TireModel::Params::loadExp（力的指数）
+class TireLaw {
+public:
+    TireLaw() = default;
+
+    static TireLaw FromMuExp(float d0, float fz0, float muExp) {
+        TireLaw law;
+        law.D0 = d0;
+        law.Fz0 = fz0;
+        law.muExp_ = muExp;
+        law.loadExp_ = 1.f + muExp;
+        return law;
+    }
+    static TireLaw FromLoadExp(float d0, float fz0, float loadExp) {
+        TireLaw law;
+        law.D0 = d0;
+        law.Fz0 = fz0;
+        law.loadExp_ = loadExp;
+        law.muExp_ = loadExp - 1.f;
+        return law;
+    }
+
+    // 单轮垂直载荷 fz [N] 下轮胎能给出的峰值力 [N]。
+    float PeakForce(float fz) const {
+        return D0 * Fz0 * std::pow(LoadRatio(fz), loadExp_);
+    }
+    // 同一支律的摩擦系数读法（QSS 侧用）：μ(fz) = peak(fz)/fz，数学等价。
+    float Mu(float fz) const { return D0 * std::pow(LoadRatio(fz), muExp_); }
+
+    float D0 = 1.60f;   // 参考载荷下的峰值摩擦系数 [–]
+    float Fz0 = 1840.f; // 参考载荷（单轮静态载荷）[N]
+
+private:
+    float LoadRatio(float fz) const {
+        return std::max(fz / Fz0, kTireMinLoadRatio);
+    }
+    // μ 的载荷指数（<0 表示载荷越大 μ 越低）与力的载荷指数，只由上面的工厂赋值。
+    float muExp_ = -0.15f;
+    float loadExp_ = 0.85f;
+};
+
+// 归一化 Magic Formula 形状（奇函数，值域 [-1,1]）：峰值在 s ≈ tan(pi/(2C))/By。
+// s 是归一化滑移（tanα / κ / σ），By 是滑移刚度，C 是形状，E 是峰后曲率。
+inline float TireShape(float By, float C, float E, float s) {
+    const float Bs = By * s;
+    return std::sin(C * std::atan(Bs - E * (Bs - std::atan(Bs))));
+}
 
 // Per-wheel tire model:
 //  - longitudinal: wheel-spin dynamics (omega) with an implicitly damped
@@ -445,14 +528,16 @@ public:
         // （docs/tyre-model-v2.md §3.2）。
         float slipDenomFloor = 0.5f;
 
-        // Lateral Magic Formula: D0*Fz0*(Fz/Fz0)^n *
-        //   sin(C*atan(By*s - E*(By*s - atan(By*s)))),  s = tan(alpha)
+        // 峰值与形状的公式在 TireLaw（本文件上方）：这三个数是它的参数，形状
+        // 三个数是 TireShape 的参数。这里只存车的数据，不存公式。
+        //   peak(Fz) = D0*Fz0*(Fz/Fz0)^loadExp
+        //   shape    = sin(C*atan(By*s - E*(By*s - atan(By*s)))),  s = tan(alpha)
         float C = 1.35f;
         float By = 11.5f;
         float E = 0.97f;
         float D0 = 1.60f;       // friction coefficient at reference load
         float Fz0 = 1840.f;     // reference vertical load (static corner) [N]
-        float loadExp = 0.85f;  // n<1 => mu falls as load grows
+        float loadExp = 0.85f;  // 力的载荷指数；<1 => mu falls as load grows
 
         // Wheel spin dynamics: Iw * domega = Tdrive - Tbrake - Fx * r.
         float wheelInertia = 1.3f;   // kg m^2
@@ -540,6 +625,8 @@ public:
 
 private:
     Params params_;
+    // 本轮的峰值律 = params_ 的三个轮胎数（同一支律的唯一实例，见 TireLaw）。
+    TireLaw law_;
     float wear_ = 0.f;
     float omega_ = 0.f;      // wheel spin [rad/s]
     float alpha_ = 0.f;      // relaxed lateral slip angle [rad]
