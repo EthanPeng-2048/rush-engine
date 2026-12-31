@@ -1,8 +1,11 @@
 module;
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include "CarModelData.h"
@@ -71,6 +74,9 @@ static_assert(offsetof(DriverControlsParams, steerLevel) + sizeof(AssistLevel) =
 static_assert(offsetof(PartBoxDesc, halfExtents) + sizeof(Vec3) == sizeof(PartBoxDesc),
               "PartBoxDesc layout moved: review ParamsDigest");
 // Top level: one assert per joint, so a new member anywhere trips one of them.
+static_assert(offsetof(VehicleParams, chassisHalfX) ==
+                  offsetof(VehicleParams, rollingResistance) + sizeof(float),
+              "VehicleParams layout moved: review ParamsDigest");
 static_assert(alignof(VehicleParams) == 4, "ParamsDigest spans assume 4-byte members");
 static_assert(offsetof(VehicleParams, damageEnabled) ==
                   offsetof(VehicleParams, controls) + sizeof(DriverControlsParams),
@@ -91,6 +97,8 @@ std::uint32_t ParamsDigest(const VehicleParams& p, std::uint32_t seed) {
     h = HashValue(h, p.wheelbase);
     h = HashValue(h, p.trackWidth);
     h = HashValue(h, p.wheelRadius);
+    h = HashValue(h, p.comTargetZ);
+    h = HashValue(h, p.rollingResistance);
     h = HashValue(h, p.chassisHalfX);
     h = HashValue(h, p.chassisHalfY);
     h = HashValue(h, p.chassisHalfZ);
@@ -129,7 +137,8 @@ void TireModel::Reset() {
 TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelocity,
                                      const Vec3& forward, const Vec3& right, float driveForce,
                                      float brakeForce, float dt, float camberLean, bool slaved,
-                                     float omegaCommanded, float casterTrail) {
+                                     float omegaCommanded, float casterTrail,
+                                     float rollResistForce) {
     Output out;
     const float r = params_.wheelRadius;
     const float Iw = params_.wheelInertia;
@@ -184,8 +193,10 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
     // 分母在峰后（k<0）钳到 0.25 保稳。旧实现用的是"接触阻尼器"近似，力 ∝ 速度
     // 残差、没有峰值滑移率，深滑移不掉力、零速附近还会形成极限环。
     const float spinSign = std::fabs(omegaEff) > 0.5f ? Signf(omegaEff) : Signf(vLong + 1e-3f);
-    const float omegaFree = slaved ? omegaEff
-                                   : omega_ + dt * (driveForce * r - brakeForce * r * spinSign) / Iw;
+    // 滚阻与刹车都抵抗转动，力矩项同号；但**只有刹车**能触发下面的握住分支。
+    const float omegaFree =
+        slaved ? omegaEff
+               : omega_ + dt * (driveForce * r - (brakeForce + rollResistForce) * r * spinSign) / Iw;
     const float kappaFree = (omegaFree * r - vLong) / vRef;
 
     // 隐式求 κ*：κ* = κ_free − c·Fx(κ*)（c = dt·r²/(Iw·vRef)）。用**割线**刚度
@@ -232,6 +243,10 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
         // 速度**都成立。旧写法把它门在 |vLong| > 0.5 m/s 上，于是步行速度以下
         // 刹车把轮子倒拖、轮胎反力再把刚停住的车推开，踩着刹车根本停不下来。
         // spinSign 是刹车抵抗的方向，结果越过零就是倒转。
+        //
+        // 谓词只看**服务刹车** brakeForce：滚阻走 rollResistForce 这个独立实参
+        // （见 physics.cppm 的签名注释），否则纯滑行时 20 N 的滚阻会让"踩了刹车"
+        // 恒成立，握住分支把 20 N 换成全锁死力并自锁。
         if (brakeForce > 1.f && omegaTire * spinSign < 0.f) {
             omega_ = 0.f;
             contact = solveContact((0.f - vLong) / vRef);
@@ -994,13 +1009,21 @@ void Vehicle::Spawn(IPhysicsWorld& world, const Transform& pose, const VehiclePa
     // volumes, so the total mass stays exactly `mass` and the inertia tensor
     // follows the real distribution (wide flat body, overhanging wings).
     // nudge ignores shapes and falls back to the single chassisHalf box.
-    const auto addBox = [&desc](const PartBoxDesc& b, int partTag) {
+    //
+    // 质心：后端按密度×体积算盒体质心（密度均匀 ⇒ 体积加权），这里在**同一个**
+    // 堆盒子的循环里把同一份几何累加成质心，不另写一份盒表（AP-01）。
+    Vec3 boxCentroid{};
+    float boxVolume = 0.f;
+    const auto addBox = [&desc, &boxCentroid, &boxVolume](const PartBoxDesc& b, int partTag) {
         if (b.halfExtents.x <= 0.f || b.halfExtents.y <= 0.f || b.halfExtents.z <= 0.f) return;
         ShapeDesc shape;
         shape.localTransform.position = b.position;  // identity rotation
         shape.halfExtents = b.halfExtents;
         shape.partTag = partTag;
         desc.shapes.push_back(shape);
+        const float volume = 8.f * b.halfExtents.x * b.halfExtents.y * b.halfExtents.z;
+        boxVolume += volume;
+        boxCentroid += b.position * volume;
     };
     for (int p = 0; p < static_cast<int>(CarPart::Count); ++p) {
         if (p == static_cast<int>(CarPart::Sidepods)) {
@@ -1021,6 +1044,33 @@ void Vehicle::Spawn(IPhysicsWorld& world, const Transform& pose, const VehiclePa
         }
     }
     addBox(params.chassisBox, -1);  // main box: no part tag (fallback)
+
+    // 静态配重：只改纵向（+Z 向前）。前后轴硬点在 ±wheelbase/2，所以前轴载荷比
+    // = 0.5 + comZ/wheelbase —— comTargetZ 是**目标**质心位置（相对车身原点），
+    // 这里换成相对盒体质心的偏移交给后端，质心高度 y 保持盒体几何的值不变。
+    if (boxVolume > 0.f) {
+        const Vec3 centroid = boxCentroid * (1.f / boxVolume);
+        desc.localCenterOffset = {0.f, 0.f, params.comTargetZ - centroid.z};
+        // APEX_CAR_COM=1 打印一次接线结果（QA 探针，正常跑不打）：质心高度必须还是
+        // 盒体几何那个数，被抹成 0 会顺手改掉侧倾力臂与载荷转移。
+        static const bool traceCom = [] {
+            const char* v = std::getenv("APEX_CAR_COM");
+            return v != nullptr && v[0] == '1';
+        }();
+        static std::atomic<bool> printed{false};
+        if (traceCom && !printed.exchange(true)) {
+            std::printf("[car-com] box centroid (%.4f, %.4f, %.4f) + offset (%.4f, %.4f, %.4f) "
+                        "= com (%.4f, %.4f, %.4f)\n",
+                        static_cast<double>(centroid.x), static_cast<double>(centroid.y),
+                        static_cast<double>(centroid.z),
+                        static_cast<double>(desc.localCenterOffset.x),
+                        static_cast<double>(desc.localCenterOffset.y),
+                        static_cast<double>(desc.localCenterOffset.z),
+                        static_cast<double>(centroid.x + desc.localCenterOffset.x),
+                        static_cast<double>(centroid.y + desc.localCenterOffset.y),
+                        static_cast<double>(centroid.z + desc.localCenterOffset.z));
+        }
+    }
 
     chassis_ = world.CreateBody(desc).value_or(kInvalidBody);
 
@@ -1355,6 +1405,18 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
             brakeForce *= aid.absBrakeScale[i];
         }
 
+        // 滚阻：轮端力矩，地面表现 Fx ≈ Crr·Fz（assets/cars 的 rolling_resistance）。
+        // 走**独立实参** rollResistForce，不并进 brakeForce：brakeForce 是"驾驶员在
+        // 踩刹车"的信号（TireModel 的握住谓词只看它），而滚阻在纯滑行时也有 20 N
+        // 量级 —— 混进去会让捂住谓词恒真，一次滑行就被换成全锁死力并自锁。
+        // 放在 ABS 之后：ABS 只管液压制动，不该按滑移把滚阻也削掉。
+        // tanh(|v|/slipDenomFloor) 让它在接触速度趋 0 时趋 0 —— 静止时凭空造力会把
+        // T-06 刚修好的静止验收重新搞红（docs/feel-metrics.md §6 O-2 补正三）。
+        const float rollResist =
+            params_.rollingResistance > 0.f
+                ? params_.rollingResistance * c.load * std::tanh(contactSpeedLong / slipDenom)
+                : 0.f;
+
         float surfaceGrip = 1.f;
         if (c.surface == SurfaceType::Grass) {
             surfaceGrip = 0.55f;
@@ -1375,7 +1437,8 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
         const float trail = IsFront(i) ? params_.suspension.casterTrailF : 0.f;
         const TireModel::Output tire =
             tires_[i].Compute(c.load * surfaceGrip, c.contactVelocity, wheelForward, wheelRight,
-                              0.f, brakeForce, dt, camber[i], slaved, wheelOmega, trail);
+                              0.f, brakeForce, dt, camber[i], slaved, wheelOmega, trail,
+                              rollResist);
         (void)world_->ApplyForce(chassis_, tire.force, c.contactPoint);
         state_.wheels[i].force = tire.force;
         state_.wheels[i].slipRatio = tire.slipRatio;
@@ -1387,13 +1450,15 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
         // applied brake torque. This is the coupling torque the crank must
         // provide; slip feeds back negatively, so braking cannot pull the
         // driveline open (front braking outpacing the commanded wheel speed
-        // would flip the rear to drive).
+        // would flip the rear to drive). Rolling resistance rides the same
+        // sum on purpose: the crank has to supply that torque too, exactly as
+        // it does for the pads (AP-01 — one resistance path, not two).
         if (!IsFront(i) && !clutchOpen) {
             const float fxAlong = Dot(tire.force, frame.forward);
             rearFx += fxAlong;
             if (i == kRearLeft) rearFxL = fxAlong;
             else rearFxR = fxAlong;
-            rearBrake += brakeForce;
+            rearBrake += brakeForce + rollResist;
         }
 
         // Tire temperature: heats with slip work, cools with speed.

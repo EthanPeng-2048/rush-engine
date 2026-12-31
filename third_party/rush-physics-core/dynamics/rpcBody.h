@@ -81,6 +81,14 @@ public:
 	// while SetTransform( ) takes the mass center: converting one into the other
 	// needs this offset, otherwise a get -> set round trip shifts the body.
 	const rpcVec3& GetLocalCenter( ) const { return m_localCenter; }
+	// Mass-center OFFSET in body-local space (metres), added to the volume
+	// centroid of the boxes before the inertia is re-referenced. A body whose
+	// real weight distribution differs from its collision geometry (a car with
+	// its ballast ahead of the rear axle, say) shifts its centre of mass here
+	// without moving a single box; the zero vector is a no-op, so bodies that
+	// never call it keep the box centroid exactly. Dynamic bodies only
+	// (static/kinematic bodies keep a zero centre).
+	void SetLocalCenterOffset( const rpcVec3& offset );
 	void ApplyTorque( const rpcVec3& torque );
 	void SetToAwake( );
 	void SetToSleep( );
@@ -161,6 +169,7 @@ private:
 	rpcTransform m_tx;
 	rpcQuaternion m_q;
 	rpcVec3 m_localCenter;
+	rpcVec3 m_localCenterOffset;
 	rpcVec3 m_worldCenter;
 	r32 m_sleepTime;
 	r32 m_gravityScale;

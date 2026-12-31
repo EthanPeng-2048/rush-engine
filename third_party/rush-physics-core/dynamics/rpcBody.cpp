@@ -51,6 +51,7 @@ rpcBody::rpcBody( const rpcBodyDef& def, rpcScene* scene )
 	m_flags = 0;
 	m_linearDamping = def.linearDamping;
 	m_angularDamping = def.angularDamping;
+	rpcIdentity( m_localCenterOffset );
 
 	if ( def.bodyType == eDynamicBody )
 		m_flags |= rpcBody::eDynamic;
@@ -625,6 +626,12 @@ void rpcBody::CalculateMassData( )
 		m_mass = mass;
 		m_invMass = r32( 1.0 ) / mass;
 		lc *= m_invMass;
+		// A declared mass-centre offset shifts the volume centroid *before* the
+		// parallel-axis step below, so the inertia and the transform offset both come
+		// from the same point: a body declared nose-heavy moves its centre of mass
+		// (and therefore its weight distribution) without moving a box. Zero offset
+		// leaves the box centroid untouched.
+		lc += m_localCenterOffset;
 		rpcMat3 identity;
 		rpcIdentity( identity );
 		inertia -= (identity * rpcDot( lc, lc ) - rpcOuterProduct( lc, lc )) * mass;
@@ -649,6 +656,13 @@ void rpcBody::CalculateMassData( )
 
 	m_localCenter = lc;
 	m_worldCenter = rpcMul( m_tx, lc );
+}
+
+//--------------------------------------------------------------------------------------------------
+void rpcBody::SetLocalCenterOffset( const rpcVec3& offset )
+{
+	m_localCenterOffset = offset;
+	CalculateMassData( );
 }
 
 //--------------------------------------------------------------------------------------------------

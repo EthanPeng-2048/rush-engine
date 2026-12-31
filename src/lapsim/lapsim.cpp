@@ -359,12 +359,27 @@ VehicleParams VehicleParamsForSeason(const std::string& season, const VehiclePar
         missing("brake_decel_cap_g", p.gearbox.brakeForceMax / (p.mass * 9.81f));
     }
 
+    // 静态配重：drive_share 是**后轴**静态载荷比。前后轴硬点在 ±wheelbase/2，
+    // 对质心取矩得
+    //   后轴载荷比 = 0.5 − comZ / wheelbase      （= drive_share）
+    //   前轴载荷比 = 0.5 + comZ / wheelbase      （= 1 − drive_share）
+    // 所以反过来解 comZ = (0.5 − drive_share)·wheelbase（负值 = 质心后移 → 后轴更重）。
+    // 轴距必须用同一份数据里的值（上面已按 CSV 覆盖过 p.wheelbase）。
+    if (have("drive_share")) {
+        p.comTargetZ = (0.5f - s.driveShare) * p.wheelbase;
+    } else {
+        missing("drive_share", 0.5f - p.comTargetZ / p.wheelbase);
+    }
+    // 滚阻是轮端力矩，驾驶侧按 Crr 直接吃（vehicle_impl.cpp 的轮循环，独立实参）。
+    if (have("rolling_resistance")) p.rollingResistance = s.rollingResistance;
+    else missing("rolling_resistance", p.rollingResistance);
+
     // 读到了但驾驶侧没有对应参数：点名，不许静默丢弃。
     const char* unmapped[] = {
         "width_mm",           "tyre_mu_lon_ratio",   "aero_cla_straight_ratio",
         "aero_cda_straight_ratio", "aero_active",    "aero_drs",
         "aero_actuator_ms",   "aero_straight_radius_m", "ers_recover_mj",
-        "ers_continuous",     "drive_share",         "rolling_resistance",
+        "ers_continuous",
     };
     std::string dropped;
     for (const char* key : unmapped) {
@@ -380,7 +395,7 @@ VehicleParams VehicleParamsForSeason(const std::string& season, const VehiclePar
     std::printf("[car-data] season=%s 已接线：mass %.0f kg, wheelbase %.2f m, "
                 "mu0 %.2f @ %.0f N (n %.2f), ClA %.2f, CdA %.2f, "
                 "ICE %.1f Nm@%.0f rpm (%.0f kW), ERS %.0f/%.0f kW, ES %.2f MJ, "
-                "brake %.2f g -> %.0f N\n",
+                "brake %.2f g -> %.0f N, comZ %+.4f m (rear %.3f), Crr %.4f\n",
                 season.c_str(), static_cast<double>(p.mass), static_cast<double>(p.wheelbase),
                 static_cast<double>(p.frontTire.D0), static_cast<double>(p.frontTire.Fz0),
                 static_cast<double>(1.f - p.frontTire.loadExp),
@@ -392,7 +407,10 @@ VehicleParams VehicleParamsForSeason(const std::string& season, const VehiclePar
                 static_cast<double>(p.ers.regenPower * 1e-3f),
                 static_cast<double>(p.ers.capacity * 1e-6f),
                 static_cast<double>(p.gearbox.brakeForceMax / (p.mass * 9.81f)),
-                static_cast<double>(p.gearbox.brakeForceMax));
+                static_cast<double>(p.gearbox.brakeForceMax),
+                static_cast<double>(p.comTargetZ),
+                static_cast<double>(0.5f - p.comTargetZ / p.wheelbase),
+                static_cast<double>(p.rollingResistance));
     return p;
 }
 

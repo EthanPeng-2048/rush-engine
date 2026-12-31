@@ -641,6 +641,12 @@ rush::Result<BodyHandle> RushPhysicsCore::CreateBody(const BodyDesc& desc) {
         impl_->boxToBody[box] = impl_->nextHandle;
         firstBox = const_cast<rpcBox*>(box);
     }
+    // Declared mass-centre offset, after every box is on the body (AddBox
+    // recomputes the mass data each time, so it has to be the last word).
+    if (desc.localCenterOffset.x != 0.f || desc.localCenterOffset.y != 0.f ||
+        desc.localCenterOffset.z != 0.f) {
+        body->SetLocalCenterOffset(ToRpc(desc.localCenterOffset));
+    }
     impl_->bodies.Set(impl_->nextHandle, body);
     impl_->bodyBoxes[impl_->nextHandle] = firstBox;
     return impl_->nextHandle++;

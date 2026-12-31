@@ -71,6 +71,13 @@ struct BodyDesc {
     // (halfExtents). Non-empty backends place every shape on the body and
     // derive mass/inertia from density * sum of volumes.
     std::vector<ShapeDesc> shapes;
+    // Explicit centre-of-mass OFFSET in body-local space, added to the shape
+    // centroid the backend derives from the boxes. Zero keeps the centroid
+    // exactly — what a static prop or a symmetric box layout wants. A car gives
+    // its static weight distribution here instead of moving collision boxes:
+    // the mass-centre offset is the only thing that determines how much of the
+    // weight sits on each axle (moments about the centre of mass).
+    Vec3 localCenterOffset{};
 };
 
 struct RayHit {
@@ -520,10 +527,16 @@ public:
     // no free spin integration, drive/brake torque no longer spins the wheel.
     // casterTrail: suspension caster trail [m]; the lateral force then emits
     // a self-aligning yaw moment (0 = no align moment, e.g. rear wheels).
+    //
+    // rollResistForce: 滚阻的轮端等效阻力 [N]（Crr·Fz）。**必须与 brakeForce 分开**：
+    //  brakeForce 是"驾驶员在踩刹车"的信号，M6 的握住谓词（`brakeForce > 1`）靠它；
+    //  滚阻在纯滑行时也有 20 N 量级，混进去会让谓词恒真，握住分支被一次滑行触发、
+    //  把 20 N 换成全锁死力并自锁。它只进两处：轮速积分的力矩项、传动系负载累计。
     Output Compute(float verticalLoad, const Vec3& contactVelocity, const Vec3& forward,
                    const Vec3& right, float driveForce, float brakeForce, float dt,
                    float camberLean = 0.f, bool slaved = false,
-                   float omegaCommanded = 0.f, float casterTrail = 0.f);
+                   float omegaCommanded = 0.f, float casterTrail = 0.f,
+                   float rollResistForce = 0.f);
 
     float Wear() const { return wear_; }
     void SetWear(float wear) { wear_ = Clampf(wear, 0.f, 1.f); }
@@ -847,6 +860,18 @@ struct VehicleParams {
     float wheelbase = 3.60f;
     float trackWidth = 1.58f;
     float wheelRadius = 0.33f;
+
+    // 静态配重：**目标**质心沿车身局部 +Z（向前）相对**车身原点**的位置 [m]（前后轴
+    // 硬点就在 ±wheelbase/2 上）。0 = 质心落在原点 ⇒ 前/后各 50%；它**不是**偏移量，
+    // 与 BodyDesc.localCenterOffset 的语义不同名（后者是相对盒体质心的增量）。
+    // 车从 assets/cars 的 drive_share 换算：comTargetZ = (0.5 − drive_share)·wheelbase
+    // （负值 = 质心后移 → 后轴载荷比上升）。Vehicle::Spawn 再把它换算成相对**盒体
+    // 几何质心**的偏移，所以盒体怎么摆都不会在这里变成第二个真源。
+    // 这是**唯一**能改变静态轴荷比的量：改弹簧刚度/静止长度/轮半径都不改变两轴分配。
+    float comTargetZ = 0.f;
+
+    // 滚阻系数 Crr（轮端力矩，地面表现 Fx ≈ Crr·Fz）。0 = 关。
+    float rollingResistance = 0.f;
 
     // Legacy single collision box (fallback only: used when partBoxes is
     // empty, otherwise the multi-box layout below replaces it).
