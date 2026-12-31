@@ -81,7 +81,7 @@ float visibility(){
         float z=p.z+dot(slope,q-p.xy);
         hits+=step(textureLod(sunDepth,q,0.).r+.000004,z);
     }
-    return 1.-.55*(1.-fade)*hits/9.;
+    return 1.-.55*min(lightIntensity,1.)*(1.-fade)*hits/9.;
 }
 
 vec3 unitVector(vec3 a){return a*inversesqrt(max(dot(a,a),1e-16));}
@@ -118,7 +118,7 @@ void main(){
     // Keep baked diffuse, modulate only by the change from the base normal.
     color=base.rgb*(1.-arm.b)*arm.r*sun*max(0.,1.+lightIntensity*(nl-max(dot(N,L),0.)))+direct*gloss;
 #else
-    base.a*=albedo.a;
+    if(albedo.a<.36) discard;
     vec3 radiance=linear*(1.-arm.b)*(ambientColor*arm.r+direct*nl*(1.-F))+direct*gloss;
     // Analytical sky reflection. The same map colours drive the sky
     // gradient and specular environment. Rough surfaces blur the horizon.
@@ -127,7 +127,7 @@ void main(){
     vec3 reflected=mix(ambientColor*.25,pow(sky,vec3(2.2)),
                        smoothstep(-rough,rough,elevation));
     vec3 fresnel=f0+(max(vec3(1.-rough),f0)-f0)*pow(clamp(1.-nv,0.,1.),5.);
-    radiance+=reflected*fresnel*arm.r*(1.-rough*.75);
+    radiance+=reflected*fresnel*arm.r*(1.-rough)*.52;
     // Smooth shoulder above diffuse white; preserve colour ratios.
     float peak=max(max(radiance.r,radiance.g),radiance.b);
     if(peak>.8) radiance*=(1.-.2*exp(-5.*(peak-.8)))/peak;

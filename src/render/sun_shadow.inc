@@ -37,11 +37,27 @@ struct MeshDraw {
 // pass. rlUnloadFramebuffer owns the attached depth texture.
 struct SunShadow {
     ::RenderTexture target{};
+    ::Shader mask{};
     ::Matrix vp{};
     std::unordered_map<MeshHandle, ::BoundingBox> bounds;
     std::vector<MeshDraw> draws;
 
     void init() {
+        const auto fs=std::string(kVersion)+R"GLSL(
+in vec2 uv;
+uniform sampler2D texture0;
+out vec4 finalColor;
+void main(){
+    if(texture(texture0,uv).a<.36) discard;
+    finalColor=vec4(1.);
+}
+)GLSL";
+        mask=LoadShaderFromMemory((std::string(kVersion)+kSurfaceVertex).c_str(),fs.c_str());
+        if (!mask.id || mask.id==rlGetShaderIdDefault()) {
+            std::fprintf(stderr,"render: depth shader failed; using contact shadows\n");
+            mask={};
+            return;
+        }
         int size = 1536;
         if (const char* preset = std::getenv("RUSH_SHADOW_SIZE")) {
             const std::string value(preset);
@@ -65,7 +81,8 @@ struct SunShadow {
     }
 
     void render(const ::Camera3D& camera, const float* sun,
-                const std::unordered_map<MeshHandle,::Model>& models) {
+                const std::unordered_map<MeshHandle,::Model>& models,
+                const std::unordered_map<TextureHandle,::Texture2D>& textures) {
         const auto dir = Vector3Normalize({sun[0],sun[1],sun[2]});
         const auto forward = Vector3Normalize(Vector3Subtract(camera.target,camera.position));
         auto centre = Vector3Add(camera.position, Vector3Scale(forward, 12.f));
@@ -92,7 +109,15 @@ struct SunShadow {
             if (it==models.end()) continue;
             const auto world = ModelMatrix(draw.transform);
             if (OutsideClip(bounds.at(draw.mesh), MatrixMultiply(world, vp))) continue;
-            ::DrawMesh(it->second.meshes[0],it->second.materials[0],world);
+            auto material=it->second.materials[0];
+            auto& base=material.maps[MATERIAL_MAP_ALBEDO].texture;
+            const auto previous=base;
+            if (const auto tex=textures.find(draw.texture); tex!=textures.end() && !draw.baked) {
+                material.shader=mask;
+                base=tex->second;
+            }
+            ::DrawMesh(it->second.meshes[0],material,world);
+            base=previous;
         }
         rlEnableBackfaceCulling();
         EndMode3D();

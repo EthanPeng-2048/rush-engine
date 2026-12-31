@@ -6,12 +6,7 @@
 //    126,453 顶点；写成 C++ 数组会是一个 ~20 MB 的 TU，编译期代价比读一次文件
 //    大三个数量级。路径走 core 的 DataPath（构建时定根目录）。
 //
-// 2. **顶点色 + 1×1 白贴图**。IRenderer 只有两条路：「带贴图 → 走 lit 着色器」
-//    和「不带贴图 → 走纯顶点色的 color 着色器」。车身颜色已经烘进顶点色，但
-//    color 着色器不打光，车会是塑料平涂。这里挂一张 1×1 纯白贴图，让
-//    `texture(白) × 顶点色 × tint` 走 lit 分支，白贴图不改变颜色却拿到方向光与
-//    高光。（直接塞源模型的贴图还有第二个问题：默认通路再乘一次顶点色 = 暗两次，
-//    0.23 × 0.26 ≈ 0.06。）
+// 2. CVB v2 按材质分块，保留 UV 与颜色、ARM 贴图。旧版使用顶点色和常量材质。
 //
 // 3. **四个轮子各自绕自己的轴心转**。资产把每个轮的顶点都相对它自己的轮心存，
 //    所以这里只要把轮心放到正确的世界位置、再叠上转向与滚动旋转即可；接地面被
@@ -41,21 +36,23 @@ namespace apex {
 namespace {
 
 constexpr std::uint32_t kCvbMagic = 0x31425643u;  // 'CVB1' little endian
-constexpr std::uint32_t kCvbVersion = 1;
+constexpr std::uint32_t kCvbVersion = 2;
 constexpr int kWheelCount = 4;
+
+struct Part { MeshHandle mesh; TextureHandle texture; };
 
 struct Asset {
     bool attempted = false;
     bool ok = false;
-    std::vector<MeshHandle> body;
-    std::array<std::vector<MeshHandle>, kWheelCount> wheels;
+    std::vector<TextureHandle> materials;
+    std::vector<Part> body;
+    std::array<std::vector<Part>, kWheelCount> wheels;
     std::array<Vec3, kWheelCount> hub{};
     std::array<float, kWheelCount> radius{};
     float length = 0.f;
     float width = 0.f;
     float height = 0.f;
-    TextureHandle paint = kInvalidTexture;
-    TextureHandle rubber = kInvalidTexture;
+
 };
 
 Asset& StateFor(CarAppearance appearance) {
@@ -113,6 +110,8 @@ public:
         return true;
     }
 
+    bool Finished() const { return offset_ == bytes_.size(); }
+
 private:
     std::vector<std::uint8_t> bytes_;
     std::size_t offset_ = 0;
@@ -130,10 +129,30 @@ bool ReadWholeFile(const std::string& path, std::vector<std::uint8_t>& out) {
     return static_cast<bool>(file);
 }
 
+TextureHandle ReadMaterial(Reader& reader, IRenderer& renderer) {
+    auto image = [&]() -> TextureData {
+        std::uint32_t size = 0;
+        if (!reader.U32(size) || size == 0 || size > 32u*1024*1024) return {};
+        std::vector<std::uint8_t> bytes(size);
+        if (!reader.Bytes(bytes.data(), size)) return {};
+        return DecodeTexture(bytes);
+    };
+    auto base = image();
+    auto arm = image();
+    TextureHandle result = kInvalidTexture;
+    if (base.pixels && arm.pixels && base.width == arm.width && base.height == arm.height) {
+        base.arm = arm.pixels;
+        result = renderer.CreateTexture(base);
+    }
+    if (base.pixels) FreeTexturePixels(base.pixels);
+    if (arm.pixels) FreeTexturePixels(arm.pixels);
+    return result;
+}
+
 // 一个 slab → 一个 GPU mesh。索引在烘的时候已经保证 ≤ 65535 个顶点（后端只有
 // unsigned short 索引，超了会静默回卷）。
 bool ReadPart(Reader& reader, std::uint32_t vertexCount, std::uint32_t indexCount,
-              IRenderer& renderer, std::vector<MeshHandle>& out) {
+              IRenderer& renderer, std::vector<Part>& out, TextureHandle texture, bool hasUV) {
     MeshData data;
     data.positions.resize(vertexCount);
     data.normals.resize(vertexCount);
@@ -149,6 +168,10 @@ bool ReadPart(Reader& reader, std::uint32_t vertexCount, std::uint32_t indexCoun
         if (!reader.Floats(xyz.data(), 3)) return false;
         data.normals[i] = {xyz[0], xyz[1], xyz[2]};
     }
+    if (hasUV) {
+        data.uvs.resize(vertexCount * 2);
+        if (!reader.Floats(data.uvs.data(), data.uvs.size())) return false;
+    }
     if (!reader.Bytes(data.colors.data(), data.colors.size())) return false;
     for (std::uint32_t i = 0; i < indexCount; ++i) {
         std::uint16_t index = 0;
@@ -156,8 +179,8 @@ bool ReadPart(Reader& reader, std::uint32_t vertexCount, std::uint32_t indexCoun
         if (index >= vertexCount) return false;   // 越界索引 = 资产坏了，别上传
         data.indices[i] = index;
     }
-    out.push_back(renderer.CreateMesh(data));
-    return out.back() != kInvalidMesh;
+    out.push_back({renderer.CreateMesh(data), texture});
+    return out.back().mesh != kInvalidMesh;
 }
 
 bool Load(IRenderer& renderer, Asset& asset, CarAppearance appearance) {
@@ -176,12 +199,12 @@ bool Load(IRenderer& renderer, Asset& asset, CarAppearance appearance) {
         std::fprintf(stderr, "render: %s 魔数不匹配（期望 CVB1）\n", path.c_str());
         return false;
     }
-    if (!reader.U32(version) || version != kCvbVersion) {
+    if (!reader.U32(version) || (version != 1 && version != kCvbVersion)) {
         std::fprintf(stderr, "render: %s 版本 %u 不认识（期望 %u）\n", path.c_str(), version,
                      kCvbVersion);
         return false;
     }
-    if (!reader.U32(partCount) || !reader.U32(wheelCount) || wheelCount != kWheelCount) {
+    if (!reader.U32(partCount) || !reader.U32(wheelCount) || !partCount || partCount > 1024 || wheelCount != kWheelCount) {
         std::fprintf(stderr, "render: %s 部件表头坏了（parts=%u wheels=%u）\n", path.c_str(),
                      partCount, wheelCount);
         return false;
@@ -199,41 +222,48 @@ bool Load(IRenderer& renderer, Asset& asset, CarAppearance appearance) {
             return false;
         }
     }
+    auto& materials = asset.materials;
+    if (version == 2) {
+        std::uint32_t count = 0;
+        if (!reader.U32(count) || !count || count > 128) return false;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            auto tex = ReadMaterial(reader, renderer);
+            if (!tex) return false;
+            materials.push_back(tex);
+        }
+    } else {
+        const std::uint8_t white[4] = {255,255,255,255};
+        for (auto roughness : {90,210}) {
+            const std::uint8_t arm[4] = {255,static_cast<std::uint8_t>(roughness),0,255};
+            auto texture = renderer.CreateTexture({1,1,white,nullptr,arm});
+            if (texture == kInvalidTexture) return false;
+            materials.push_back(texture);
+        }
+    }
     for (std::uint32_t part = 0; part < partCount; ++part) {
         std::uint32_t role = 0, vertexCount = 0, indexCount = 0;
         if (!reader.U32(role) || !reader.U32(vertexCount) || !reader.U32(indexCount)) {
             std::fprintf(stderr, "render: %s 第 %u 个部件的表头被截断\n", path.c_str(), part);
             return false;
         }
-        if (role > static_cast<std::uint32_t>(kWheelCount) || indexCount % 3 != 0) {
+        if (role > static_cast<std::uint32_t>(kWheelCount) || !vertexCount || vertexCount > 65535 ||
+            !indexCount || indexCount > 3000000 || indexCount % 3 != 0) {
             std::fprintf(stderr, "render: %s 第 %u 个部件字段非法（role=%u indices=%u）\n",
                          path.c_str(), part, role, indexCount);
             return false;
         }
-        std::vector<MeshHandle>& target =
+        std::vector<Part>& target =
             role == 0 ? asset.body : asset.wheels[role - 1];
-        if (!ReadPart(reader, vertexCount, indexCount, renderer, target)) {
+        std::uint32_t material = role == 0 ? 0 : 1;
+        if ((version == 2 && !reader.U32(material)) || material >= materials.size() ||
+            !ReadPart(reader, vertexCount, indexCount, renderer, target, materials[material], version == 2)) {
             std::fprintf(stderr, "render: %s 第 %u 个部件几何被截断\n", path.c_str(), part);
             return false;
         }
     }
-    // 车身颜色是烘好的，白贴图只是为了让 lit 分支生效（见文件头 §2）。
-    const std::uint8_t white[4] = {255, 255, 255, 255};
-    TextureData texture;
-    texture.width = 1;
-    texture.height = 1;
-    texture.pixels = white;
-    // CVB1 carries vertex colours, no material UVs. Supply uniform
-    // dielectric surfaces rather than inventing a UV layout. Roughness is
-    // an art direction choice, not measured tyre or paint data.
-    const std::uint8_t paint[4] = {255, 90, 0, 255};
-    const std::uint8_t rubber[4] = {255, 210, 0, 255};
-    texture.arm = paint;
-    asset.paint = renderer.CreateTexture(texture);
-    texture.arm = rubber;
-    asset.rubber = renderer.CreateTexture(texture);
-    if (!asset.paint || !asset.rubber) {
-        std::fprintf(stderr, "car: material upload failed; using vertex colour fallback\n");
+    if (!reader.Finished() || asset.body.empty()) return false;
+    for (const auto& wheel : asset.wheels) {
+        if (wheel.empty()) return false;
     }
     asset.ok = true;
     return true;
@@ -241,7 +271,19 @@ bool Load(IRenderer& renderer, Asset& asset, CarAppearance appearance) {
 
 Asset& Ensure(IRenderer& renderer, CarAppearance appearance) {
     Asset& asset = StateFor(appearance);
-    if (!asset.attempted) Load(renderer, asset, appearance);
+    if (!asset.attempted && !Load(renderer, asset, appearance)) {
+        auto release = [&](const auto& parts) {
+            for (const auto& part : parts) {
+                if (part.mesh != kInvalidMesh) renderer.DestroyMesh(part.mesh);
+            }
+        };
+        release(asset.body);
+        for (const auto& wheel : asset.wheels) release(wheel);
+        for (const auto texture : asset.materials) renderer.DestroyTexture(texture);
+        asset = Asset{};
+        asset.attempted = true;
+        std::fprintf(stderr, "render: failed to load %s; using fallback\n", FileName(appearance));
+    }
     return asset;
 }
 
@@ -274,13 +316,13 @@ bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance, const CarDrawI
     body.position += TransformDirection(input.chassis, Vec3{0.f, -input.bodyDrop, 0.f});
 
     if (input.shadowGrounded && renderer.ShadowsEnabled()) {
-        for (MeshHandle mesh : asset.body) {
-            renderer.DrawMeshShadow(mesh, body, input.shadowGroundY,
+        for (const auto& part : asset.body) {
+            renderer.DrawMeshShadow(part.mesh, body, input.shadowGroundY,
                                     Color{0.f, 0.f, 0.f, 0.32f});
         }
     }
-    for (MeshHandle mesh : asset.body) {
-        renderer.DrawMesh(mesh, body, tint, asset.paint, false, true);
+    for (const auto& part : asset.body) {
+        renderer.DrawMesh(part.mesh, body, tint, part.texture, false, true);
     }
 
     for (int i = 0; i < kWheelCount; ++i) {
@@ -297,8 +339,8 @@ bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance, const CarDrawI
             input.chassis, Vec3{asset.hub[static_cast<std::size_t>(i)].x, hubY,
                                 asset.hub[static_cast<std::size_t>(i)].z});
         wheel.rotation = rotation;
-        for (MeshHandle mesh : asset.wheels[static_cast<std::size_t>(i)]) {
-            renderer.DrawMesh(mesh, wheel, tint, asset.rubber, false, true);
+        for (const auto& part : asset.wheels[static_cast<std::size_t>(i)]) {
+            renderer.DrawMesh(part.mesh, wheel, tint, part.texture, false, true);
         }
     }
     return true;

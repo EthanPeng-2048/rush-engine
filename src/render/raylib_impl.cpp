@@ -20,6 +20,7 @@ namespace {
 
 #include "surface_material.inc"
 #include "sun_shadow.inc"
+#include "cloud_layer.inc"
 
 // 只给 APEX_RENDER_STATS 用的同步点。raylib/rlgl 没有导出 glFinish，而"这帧到底
 // 画了多久"必须有它：没有同步就只能量到提交（GPU 还在后面排队）。从 opengl32.dll
@@ -86,6 +87,7 @@ struct RaylibBackend::Impl {
     MeshHandle nextMesh = 1;
     TextureHandle nextTexture = 1;
     SunShadow shadow;
+    CloudLayer clouds;
     bool recording = false;
     ::Matrix cameraVP{};
     std::unordered_map<TextureHandle, SurfaceMaps> details;
@@ -168,6 +170,7 @@ bool RaylibBackend::Init(int width, int height, const std::string& title) {
         impl_->uniforms.emplace_back(shader);
     }
     impl_->shadow.init();
+    impl_->clouds.init();
     // 帧时采样默认关闭：`--bench` / `--stress` 用的是 NullBackend（一个像素都不画），
     // 所以"贴图 + 天光改完 240 Hz 还够不够"只能在真渲染循环里量。打开后每帧记一次
     // BeginFrame→EndFrame 的墙钟，退出时打 p50/p99（这是 CPU 侧提交流程的时间，
@@ -208,6 +211,8 @@ void RaylibBackend::Shutdown() {
     for (auto& [handle, texture] : impl_->textures) UnloadTexture(texture);
     impl_->textures.clear();
     for (auto& entry : impl_->details) entry.second.unload();
+    if (impl_->clouds.shader.id) UnloadShader(impl_->clouds.shader);
+    if (impl_->shadow.mask.id) UnloadShader(impl_->shadow.mask);
     if (impl_->shadow.target.id) rlUnloadFramebuffer(impl_->shadow.target.id);
     if (impl_->texUnlitShader.id) UnloadShader(impl_->texUnlitShader);
     if (impl_->litShader.id != 0) UnloadShader(impl_->litShader);
@@ -249,6 +254,7 @@ void RaylibBackend::BeginFrame() {
     // 同一片雾，否则远处地面在雾里、脚下在纯色里，像两套场景。
     const ::Color below = ToRaylib(Color{e.fogColor[0], e.fogColor[1], e.fogColor[2], 1.f});
     ::ClearBackground(below);
+    if (impl_->clouds.draw(cam,e,width,height,tanHalf)) return;
     if (horizonY > 0) ::DrawRectangleGradientV(0, 0, width, horizonY, zenith, horizon);
     if (horizonY < height) {
         ::DrawRectangleGradientV(0, horizonY, width, height - horizonY, horizon, below);
@@ -299,7 +305,7 @@ void RaylibBackend::EndScene() {
     if (impl_->recording) {
         ::EndMode3D();
         auto& pass = impl_->shadow;
-        pass.render(impl_->camera, impl_->env.sunDir, impl_->models);
+        pass.render(impl_->camera, impl_->env.sunDir, impl_->models, impl_->textures);
         impl_->recording = false;
         ::BeginMode3D(impl_->camera);
         for (const auto& u : impl_->uniforms) SetShaderValueMatrix(u.shader, u.sunVP, pass.vp);
