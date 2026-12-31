@@ -130,6 +130,7 @@ float TireModel::GripMultiplier() const {
 
 void TireModel::Reset() {
     wear_ = 0.f;
+    kappaRelax_ = 0.f;
     omega_ = 0.f;
     alpha_ = 0.f;
 }
@@ -239,6 +240,17 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
     };
     Contact contact = solveContact(kappaStar);
 
+    // 纵向松弛（与侧向 `alpha_` 对称，T-16）：力不在一个子步里跳到滑移的瞬时值，
+    // 而是在 `relaxLength` 上建立。没有它时，零速附近的纵向力是**速度的立即函数**
+    // —— 低速刚度 Σ2·peak·By·C/vRef ≈ 627 kN/(m/s)，是 240 Hz 显式积分稳定上限
+    // 2m/dt = 384 kN/(m/s) 的 1.63 倍，力因此退化成继电器：踩住刹车在 7.4% 合成坡上
+    // 仍以约 1 cm/s 行走、8 s 漂 0.084 m（docs/tyre-model-v2.md §6.5 ④）。
+    // 速率里的 `max(|vLong|, 4)` 与侧向那条用同一个地板同一个理由：v→0 时松弛不能
+    // 停摆，否则静摩擦又被冻成一个不衰减的力（那正是 §6.4 毛刷失败的原因）。
+    const float kappaRate =
+        std::min(1.f, dt * std::max(std::fabs(vLong), 10.f) / params_.relaxLength);
+
+    float kappaTarget = kappaStar;   // slaved 轮没有轮速自由度，目标就是隐式解
     if (!slaved) {
         const float omegaTire = omegaFree - dt * contact.fx * r / Iw;
         // 刹车是单向的：能把轮子刹停，永远不能把它拖着倒转 —— 而且这条在**任何
@@ -251,11 +263,16 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
         // 恒成立，握住分支把 20 N 换成全锁死力并自锁。
         if (brakeForce > 1.f && omegaTire * spinSign < 0.f) {
             omega_ = 0.f;
-            contact = solveContact((0.f - vLong) / vRef);
+            kappaTarget = (0.f - vLong) / vRef;
         } else {
             omega_ = Clampf(omegaTire, -260.f, 260.f);
         }
     }
+    // 松弛状态**所有轮**都要推进（包括 slaved 的驱动后轴）：早期版本只在
+    // `!slaved` 分支里写它，于是后轴的 kappaRelax_ 永远是 0、接触力被算成 0 ——
+    // 车只剩前轴，连加速都做不到（drive-test 的 ers 两条当场红）。
+    kappaRelax_ += (kappaTarget - kappaRelax_) * kappaRate;
+    contact = solveContact(kappaRelax_);
 
     // Slip from the wheel speed that actually runs **this substep**. For a free
     // wheel that is the post-branch `omega_` — the lock branch above pins it to 0
@@ -1169,6 +1186,7 @@ VehicleSnapshotState Vehicle::SaveState() const {
     for (int i = 0; i < 4; ++i) {
         s.wheelOmega[i] = tires_[i].Omega();
         s.wheelAlpha[i] = tires_[i].Alpha();
+        s.wheelKappaRelax[i] = tires_[i].KappaRelax();
     }
     s.engine = engine_;
     s.ers = ers_;
@@ -1193,7 +1211,8 @@ void Vehicle::RestoreState(const VehicleSnapshotState& snapshot) {
     state_.velocity = snapshot.linearVelocity;
     state_.angularVelocity = snapshot.angularVelocity;
     for (int i = 0; i < 4; ++i) {
-        tires_[i].SetIntegrator(snapshot.wheelOmega[i], snapshot.wheelAlpha[i]);
+        tires_[i].SetIntegrator(snapshot.wheelOmega[i], snapshot.wheelAlpha[i],
+                             snapshot.wheelKappaRelax[i]);
         // Wear is authored by the snapshot's readout (that is the field the
         // network carries); keep the tire model in step with it.
         tires_[i].SetWear(state_.wheels[i].wear);

@@ -545,9 +545,12 @@ public:
     // Integrator state access for rollback (Vehicle::SaveState/RestoreState):
     // omega is the wheel spin [rad/s], alpha the relaxed lateral slip [rad].
     float Alpha() const { return alpha_; }
-    void SetIntegrator(float omega, float alphaRad) {
+    // 纵向滑移的松弛状态（与侧向 alpha 对称，见 docs/tyre-model-v2.md 6.5 第 4 条）。
+    float KappaRelax() const { return kappaRelax_; }
+    void SetIntegrator(float omega, float alphaRad, float kappaRelax = 0.f) {
         omega_ = omega;
         alpha_ = alphaRad;
+        kappaRelax_ = kappaRelax;
     }
     void Reset();
 
@@ -556,6 +559,7 @@ private:
     float wear_ = 0.f;
     float omega_ = 0.f;      // wheel spin [rad/s]
     float alpha_ = 0.f;      // relaxed lateral slip angle [rad]
+    float kappaRelax_ = 0.f; // relaxed longitudinal slip (same relaxation length)
 };
 
 
@@ -1319,6 +1323,9 @@ struct VehicleSnapshotState {
     // readout, these are the values Update() integrates forward).
     std::array<float, 4> wheelOmega{};
     std::array<float, 4> wheelAlpha{};
+    // 纵向滑移松弛状态（T-16）。与 wheelAlpha 一样是**本地**回滚状态：
+    // 网码的契约是先 SaveState 再用线上字段覆盖、最后 RestoreState，没传的字段保持本地值。
+    std::array<float, 4> wheelKappaRelax{};
 
     Engine engine;
     ErsUnit ers;
