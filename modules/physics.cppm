@@ -1235,6 +1235,13 @@ private:
 
 // --- Driver controls (input processing — NOT a car component) --------------
 // Keyboard smoothing + counter-steer/anti-spin. Sits on the input→intent edge.
+//
+// 它**不是**车的动力学：把方向轴变成轮角的限速斜坡（`steerTauWind`）、反打辅助、
+// 油门/刹车平滑都在这里。单列的理由：这些是"输入怎么被实现"的问题，不是"车怎么
+// 响应"的问题；两者混在一起时，测量台量到的 rise / overshoot / 相位里有一半是这个
+// 斜坡贡献的（100 km/h 下可用转向速率只有 30.3 °/s，扫频到 5 Hz 就削顶）。
+// 所以 Vehicle 有两个入口看它：`Update()` 走整形（玩家路径），`UpdateUnshaped()`
+// 绕开整形（测量台要走这条才看得见车本身，docs/feel-metrics.md §7 T-02）。
 class DriverControls {
 public:
     struct State {
@@ -1253,6 +1260,10 @@ public:
     void Init(const DriverControlsParams& p) { params_ = p; st_ = State{}; }
     // Smooth raw input (keyboard easing) + counter-steer/anti-spin.
     Output Process(const CarInput& raw, const CarFrame& frame, const VehicleParams& p);
+    // 直通：不限速、不反打、不平滑，把 raw 轴**一次**映射成已实现轮角。只给测量台
+    // 用（要的是"裸车响应"）；玩家路径不许走 —— 键盘一次跳到满舵不是可玩的手感，
+    // 那正是 `steerTauWind` 存在的理由。无状态，所以是 static。
+    static Output Passthrough(const CarInput& raw, float speed, const VehicleParams& p);
     void Reset();
     const State& StateRef() const { return st_; }
 
@@ -1317,6 +1328,13 @@ public:
     // Assistance → Powertrain → Tires → Aero, then applies the summed forces.
     void Update(const CarInput& input, float dt);
 
+    // 测量台入口：**不经过** DriverControls（不限速、不反打、不平滑）。`input.steer`
+    // 仍是 -1..1 的归一化轴，由 `Passthrough` 一次映射成轮角。其余输入（油门/刹车/
+    // 辅助/换挡）完全同 `Update` —— 两条入口落到同一个 `StepShaped`，不存在"绕过
+    // 整形就等于绕过物理"的第二条力路径（AP-01）。`controls_` 的状态原地不动，
+    // 所以混用两条入口不会污染 rollback 快照。
+    void UpdateUnshaped(const CarInput& input, float dt);
+
     void ProcessContacts(const std::vector<ContactEvent>& contacts, float dt);
 
     void Reset(const Transform& pose);
@@ -1347,6 +1365,13 @@ public:
 
 private:
     void UpdateDamageFromContact(const ContactEvent& event);
+
+    // 车架快照（位姿 + 速度 + 三个轴）。`Update` / `UpdateUnshaped` 各造一次，
+    // 只为了让"整形器要不要参与"成为唯一的分叉点。
+    CarFrame FetchFrame(float dt) const;
+    // 两条入口的唯一实现：从这里往下，组件只认**已整形**的输入。
+    void StepShaped(const CarInput& input, const DriverControls::Output& shaped,
+                    const CarFrame& frame, float dt);
 
     IPhysicsWorld* world_ = nullptr;
     BodyHandle chassis_ = kInvalidBody;

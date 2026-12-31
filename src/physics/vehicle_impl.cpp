@@ -835,6 +835,24 @@ DriverControls::Output DriverControls::Process(const CarInput& raw, const CarFra
     return out;
 }
 
+DriverControls::Output DriverControls::Passthrough(const CarInput& raw, float speed,
+                                                   const VehicleParams& p) {
+    Output out;
+    out.handbrake = raw.handbrake;
+    out.reverse = raw.reverse;
+    out.drsRequest = raw.drsRequest;
+    out.drsZone = raw.drsZone;
+    out.wingToggle = raw.wingToggle;
+    out.overtake = raw.overtake;
+    // 与 Process 同一套符号与包络：整形器只是把"这一步走多远"变成"一步到位"，
+    // 幅值口径不变（所以扫频幅度按包络百分比声明时，两条通道可直接对照）。
+    const float steerRange = SteerEnvelopeDeg(p, speed) * kDegToRad;
+    out.steer = -raw.steer * steerRange;
+    out.throttle = raw.throttle;
+    out.brake = raw.brake;
+    return out;
+}
+
 void DriverControls::Reset() { st_ = State{}; }
 
 // ============================================================================
@@ -1117,10 +1135,8 @@ void Vehicle::RestoreState(const VehicleSnapshotState& snapshot) {
     }
 }
 
-void Vehicle::Update(const CarInput& input, float dt) {
-    if (!world_ || chassis_ == kInvalidBody) return;
-
-    // --- Build the chassis frame handed to every component -----------------
+// --- Build the chassis frame handed to every component ---------------------
+CarFrame Vehicle::FetchFrame(float dt) const {
     CarFrame frame;
     frame.world = world_;
     frame.dt = dt;
@@ -1134,10 +1150,25 @@ void Vehicle::Update(const CarInput& input, float dt) {
     frame.right = TransformDirection(frame.chassis, Vec3{1.f, 0.f, 0.f});
     frame.up = TransformDirection(frame.chassis, Vec3{0.f, 1.f, 0.f});
     frame.angularVelocity = snap.angularVelocity;
+    return frame;
+}
+
+void Vehicle::Update(const CarInput& input, float dt) {
+    if (!world_ || chassis_ == kInvalidBody) return;
 
     // --- 1. Driver controls: smoothing + counter-steer (input processing) --
-    const DriverControls::Output ctrl = controls_.Process(input, frame, params_);
+    const CarFrame frame = FetchFrame(dt);
+    StepShaped(input, controls_.Process(input, frame, params_), frame, dt);
+}
 
+void Vehicle::UpdateUnshaped(const CarInput& input, float dt) {
+    if (!world_ || chassis_ == kInvalidBody) return;
+    const CarFrame frame = FetchFrame(dt);
+    StepShaped(input, DriverControls::Passthrough(input, frame.speed, params_), frame, dt);
+}
+
+void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ctrl,
+                         const CarFrame& frame, float dt) {
     // --- Mode latching (wing mode / DRS) ----------------------------------
     if (HasCapability(params_.capabilities, VehicleCapability::ActiveAero) && ctrl.wingToggle &&
         !wingTogglePrev_) {
