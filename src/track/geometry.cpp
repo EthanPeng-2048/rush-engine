@@ -46,6 +46,8 @@ struct SurfaceMap {
 };
 constexpr SurfaceMap kSurfaceMaps[] = {
     {"asphalt", "assets/import/textures/asphalt_pit_lane_diff_1k.jpg", 6.f},
+    {"kerb", "assets/import/textures/anti_slip_concrete_diff_1k.jpg", 2.5f},
+    {"gravel", "assets/import/textures/gravel_floor_02_diff_1k.jpg", 2.f},
     {"grass", "assets/import/textures/leafy_grass_diff_1k.jpg", 6.f},
 };
 constexpr size_t kSurfaceMapCount = sizeof(kSurfaceMaps) / sizeof(kSurfaceMaps[0]);
@@ -100,7 +102,31 @@ SurfaceTexture LoadSurfaceTexture(IRenderer& renderer, const SurfaceMap& spec) {
         const double mean = count > 0 ? sum[c] / (255.0 * static_cast<double>(count)) : 1.0;
         out.invMean[c] = static_cast<float>(1.0 / std::max(mean, 1e-3));
     }
-    out.handle = renderer.CreateTexture(decoded);
+    auto companion = [&](const char* suffix) -> TextureData {
+        const auto file = path.substr(0, path.rfind("_diff_")) + suffix;
+        if (ReadFileBytes(file, bytes)) {
+            auto image = DecodeTexture(bytes);
+            if (image.pixels && image.width == decoded.width && image.height == decoded.height)
+                return image;
+            if (image.pixels) FreeTexturePixels(image.pixels);
+        }
+        std::fprintf(stderr, "track: missing or invalid %s; using neutral map\n", file.c_str());
+        return {};
+    };
+    auto material = decoded;
+    material.normalGL = companion("_nor_gl_1k.jpg").pixels;
+    material.arm = companion("_arm_1k.jpg").pixels;
+    // Painted kerbs retain the authored stripe colours. Only the relief
+    // and roughness come from the underlying unpainted concrete.
+    std::vector<uint8_t> paint;
+    if (std::strcmp(spec.materialId, "kerb") == 0) {
+        paint.assign(count * 4, 255);
+        material.pixels = paint.data();
+        for (auto& channel : out.invMean) channel = 1.f;
+    }
+    out.handle = renderer.CreateTexture(material);
+    if (material.normalGL) FreeTexturePixels(material.normalGL);
+    if (material.arm) FreeTexturePixels(material.arm);
     FreeTexturePixels(decoded.pixels);
     if (out.handle == kInvalidTexture) {
         std::fprintf(stderr, "track: 贴图上传失败 %s（材质 %s 退回顶点色）\n", path.c_str(),
@@ -110,10 +136,10 @@ SurfaceTexture LoadSurfaceTexture(IRenderer& renderer, const SurfaceMap& spec) {
 }
 
 // 顶点色 = 材质色 ÷ 贴图平均色（见 SurfaceTexture 的注释）。
-Color TextureTint(const Material& m, const SurfaceTexture& s) {
-    return Color{Clampf(m.color[0] * s.invMean[0], 0.f, 1.f),
-                 Clampf(m.color[1] * s.invMean[1], 0.f, 1.f),
-                 Clampf(m.color[2] * s.invMean[2], 0.f, 1.f), m.color[3]};
+Color TextureTint(Color m, const SurfaceTexture& s) {
+    return Color{Clampf(m.r * s.invMean[0], 0.f, 1.f),
+                 Clampf(m.g * s.invMean[1], 0.f, 1.f),
+                 Clampf(m.b * s.invMean[2], 0.f, 1.f), m.a};
 }
 
 // 构建期的方向光烘焙（V4-P4）：albedo × (ambient + N·L × sun)。
@@ -217,7 +243,7 @@ Vec3 OnSample(const TrackSample& s, float lateral, float dh) {
 // 除上贴图尺寸（一张贴图 = surface.tile 米），顶点色退成 TextureTint。
 //
 // 挂贴图的条带（沥青/草地）走 unlit 通路，顶点色就是"反照率 ÷ 贴图均值"，**不烘光**
-// （理由见 LightBake 的说明）。不挂贴图的（护栏/路缘/标线）走顶点色着色器，颜色是
+// （理由见 LightBake 的说明）。不挂贴图的（护栏/标线）走顶点色着色器，颜色是
 // 数据里的原值——竖直面不能吃方向光。
 void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
                    const Vec3& d, const Vec3* n, const Material& mat, float d0, float d1,
@@ -238,7 +264,7 @@ void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec
         const Vec3 quad[4] = {a + (c - a) * t0, b + (d - b) * t0, a + (c - a) * t1,
                               b + (d - b) * t1};
         const Vec3 nq[4] = {normAt(0, t0), normAt(1, t0), normAt(0, t1), normAt(1, t1)};
-        const Color color = surface != nullptr ? TextureTint(mat, *surface)
+        const Color color = surface != nullptr ? TextureTint(MaterialColor(mat, arcMid), *surface)
                                                : MaterialColor(mat, arcMid);
         PushQuadN(chunker, quad[0], quad[1], quad[2], quad[3], nq, color, u0 * invTile,
                   u1 * invTile, v0 * invTile, v1 * invTile);
@@ -317,7 +343,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     // 同一份 TrackCell，所以不存在"网格切 20 刀、碰撞切 21 刀"这种漂移。
     // 顶点色仍是逐格烘的，格沿弧长按材质的交替周期再切（PushStripQuad）。
     MeshChunker strips(kMaxVerts);                 // 顶点色路径（护栏/路缘/标线/缓冲）
-    MeshChunker stripsTextured[kSurfaceMapCount];  // 每种贴图一桶（只多两次 draw）
+    MeshChunker stripsTextured[kSurfaceMapCount];  // 每种贴图一桶
     MeshChunker barriers(kMaxVerts);
     // 横向 UV 用**米**。原先是 cell.u0/u1（整条剖面外沿归一化的 0..1）：一条 3 m 的
     // 沥青带在里面只占 0.02，整张 1K 贴图被拉成一条竖线——这就是"路面没有材质"的

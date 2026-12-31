@@ -9,6 +9,7 @@ module;
 #include <cstdint>
 #include "raylib.h"
 #include "rlgl.h"
+#include "raymath.h"
 
 module rush.engine.render;
 import rush.engine.core;
@@ -17,237 +18,8 @@ namespace apex {
 
 namespace {
 
-// Simple lit material for textured meshes. raylib's default shader is unlit
-// (vertex color * texture color), which is why meshes looked flat; this shader
-// adds a directional key light plus a specular term so paint reads like paint.
-// We embed two GLSL variants because desktop raylib is OpenGL 3.3 and the
-// emscripten build is WebGL2 (GLES 3.0). raylib binds the standard attribute
-// and uniform names (vertexPosition, matModel, colDiffuse, texture0, mvp).
-// `#version` must be the very first characters of each source: ANGLE (WebGL)
-// rejects a leading newline outright, while desktop drivers happened to tolerate
-// it — which is why the web build aborted on shader compile.
-#if defined(__EMSCRIPTEN__)
-constexpr const char* kLitVert = R"GLSL(#version 300 es
-precision highp float;
-in vec3 vertexPosition;
-in vec2 vertexTexCoord;
-in vec3 vertexNormal;
-in vec4 vertexColor;
-uniform mat4 mvp;
-uniform mat4 matModel;
-out vec2 fragTexCoord;
-out vec3 fragNormal;
-out vec3 fragPos;
-out vec4 fragColor;
-void main() {
-    fragTexCoord = vertexTexCoord;
-    fragColor = vertexColor;
-    mat3 normalMatrix = mat3(matModel);
-    fragNormal = normalize(normalMatrix * vertexNormal);
-    fragPos = (matModel * vec4(vertexPosition, 1.0)).xyz;
-    gl_Position = mvp * vec4(vertexPosition, 1.0);
-}
-)GLSL";
-constexpr const char* kLitFrag = R"GLSL(#version 300 es
-precision highp float;
-in vec2 fragTexCoord;
-in vec3 fragNormal;
-in vec3 fragPos;
-in vec4 fragColor;
-uniform sampler2D texture0;
-uniform vec4 colDiffuse;
-uniform vec3 viewPos;
-uniform vec3 lightDir;
-uniform vec3 lightColor;
-uniform float lightIntensity;
-uniform vec3 ambientColor;
-uniform vec3 fogColor;
-uniform float fogDensity;
-out vec4 finalColor;
-void main() {
-    vec4 texColor = texture(texture0, fragTexCoord) * fragColor * colDiffuse;
-    vec3 N = normalize(fragNormal);
-    vec3 L = normalize(lightDir);
-    float diff = max(dot(N, L), 0.0);
-    vec3 V = normalize(viewPos - fragPos);
-    vec3 H = normalize(L + V);
-    float spec = pow(max(dot(N, H), 0.0), 40.0);
-    vec3 lighting = ambientColor + diff * lightColor * lightIntensity;
-    vec3 color = texColor.rgb * lighting + spec * lightColor * lightIntensity * 0.5;
-    float fogDist = length(viewPos - fragPos);
-    float fogAmount = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);
-    vec3 fogged = mix(color, fogColor, clamp(fogAmount, 0.0, 1.0));
-    finalColor = vec4(fogged, texColor.a);
-}
-)GLSL";
-#else
-constexpr const char* kLitVert = R"GLSL(#version 330
-in vec3 vertexPosition;
-in vec2 vertexTexCoord;
-in vec3 vertexNormal;
-in vec4 vertexColor;
-uniform mat4 mvp;
-uniform mat4 matModel;
-out vec2 fragTexCoord;
-out vec3 fragNormal;
-out vec3 fragPos;
-out vec4 fragColor;
-void main() {
-    fragTexCoord = vertexTexCoord;
-    fragColor = vertexColor;
-    mat3 normalMatrix = mat3(matModel);
-    fragNormal = normalize(normalMatrix * vertexNormal);
-    fragPos = (matModel * vec4(vertexPosition, 1.0)).xyz;
-    gl_Position = mvp * vec4(vertexPosition, 1.0);
-}
-)GLSL";
-constexpr const char* kLitFrag = R"GLSL(#version 330
-in vec2 fragTexCoord;
-in vec3 fragNormal;
-in vec3 fragPos;
-in vec4 fragColor;
-uniform sampler2D texture0;
-uniform vec4 colDiffuse;
-uniform vec3 viewPos;
-uniform vec3 lightDir;
-uniform vec3 lightColor;
-uniform float lightIntensity;
-uniform vec3 ambientColor;
-uniform vec3 fogColor;
-uniform float fogDensity;
-out vec4 finalColor;
-void main() {
-    vec4 texColor = texture(texture0, fragTexCoord) * fragColor * colDiffuse;
-    vec3 N = normalize(fragNormal);
-    vec3 L = normalize(lightDir);
-    float diff = max(dot(N, L), 0.0);
-    vec3 V = normalize(viewPos - fragPos);
-    vec3 H = normalize(L + V);
-    float spec = pow(max(dot(N, H), 0.0), 40.0);
-    vec3 lighting = ambientColor + diff * lightColor * lightIntensity;
-    vec3 color = texColor.rgb * lighting + spec * lightColor * lightIntensity * 0.5;
-    float fogDist = length(viewPos - fragPos);
-    float fogAmount = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);
-    vec3 fogged = mix(color, fogColor, clamp(fogAmount, 0.0, 1.0));
-    finalColor = vec4(fogged, texColor.a);
-}
-)GLSL";
-#endif
-
-// 顶点色路径的着色器（V4-P4）：路面的颜色是烘在顶点里的，不能加方向光（墙的
-// 竖直面会立刻黑掉一半），但雾必须**对整场生效**——否则远处的地形在雾里、脚下
-// 的路不在，看上去像两套场景。所以这里只做 "顶点色 * tint + 雾"。
-#if defined(__EMSCRIPTEN__)
-constexpr const char* kColorVert = R"GLSL(#version 300 es
-precision highp float;
-in vec3 vertexPosition;
-in vec3 vertexNormal;
-in vec4 vertexColor;
-uniform mat4 mvp;
-uniform mat4 matModel;
-out vec4 fragColor;
-out vec3 fragPos;
-void main() {
-    fragColor = vertexColor;
-    fragPos = (matModel * vec4(vertexPosition, 1.0)).xyz;
-    gl_Position = mvp * vec4(vertexPosition, 1.0);
-}
-)GLSL";
-constexpr const char* kColorFrag = R"GLSL(#version 300 es
-precision highp float;
-in vec4 fragColor;
-in vec3 fragPos;
-uniform vec4 colDiffuse;
-uniform vec3 viewPos;
-uniform vec3 fogColor;
-uniform float fogDensity;
-out vec4 finalColor;
-void main() {
-    vec3 color = fragColor.rgb * colDiffuse.rgb;
-    float fogDist = length(viewPos - fragPos);
-    float fogAmount = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);
-    finalColor = vec4(mix(color, fogColor, clamp(fogAmount, 0.0, 1.0)),
-                      fragColor.a * colDiffuse.a);
-}
-)GLSL";
-#else
-constexpr const char* kColorVert = R"GLSL(#version 330
-in vec3 vertexPosition;
-in vec3 vertexNormal;
-in vec4 vertexColor;
-uniform mat4 mvp;
-uniform mat4 matModel;
-out vec4 fragColor;
-out vec3 fragPos;
-void main() {
-    fragColor = vertexColor;
-    fragPos = (matModel * vec4(vertexPosition, 1.0)).xyz;
-    gl_Position = mvp * vec4(vertexPosition, 1.0);
-}
-)GLSL";
-constexpr const char* kColorFrag = R"GLSL(#version 330
-in vec4 fragColor;
-in vec3 fragPos;
-uniform vec4 colDiffuse;
-uniform vec3 viewPos;
-uniform vec3 fogColor;
-uniform float fogDensity;
-out vec4 finalColor;
-void main() {
-    vec3 color = fragColor.rgb * colDiffuse.rgb;
-    float fogDist = length(viewPos - fragPos);
-    float fogAmount = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);
-    finalColor = vec4(mix(color, fogColor, clamp(fogAmount, 0.0, 1.0)),
-                      fragColor.a * colDiffuse.a);
-}
-)GLSL";
-#endif
-
-// 第三条通路：**带贴图但不打光**。地面（沥青/草地）的顶点色是"材质色 ÷ 贴图均值
-// × 方向光"——反照率与光照都在构建期烘好了（track/geometry.cpp 的 LightBake），贴图
-// 只提供细节。如果走 lit 通路，反照率会被乘上 ambient + N·L（本图 ×1.4）再加一层
-// 加法高光，结果是路面整体发白、细节被面纱糊平——这正是之前"沥青变淡变平"的原因。
-// 复用 kLitVert（它已经输出 fragTexCoord / fragColor / fragPos），只换片元。
-#if defined(PLATFORM_WEB)
-constexpr const char* kTexUnlitFrag = R"GLSL(#version 300 es
-precision mediump float;
-in vec2 fragTexCoord;
-in vec4 fragColor;
-in vec3 fragPos;
-uniform sampler2D texture0;
-uniform vec4 colDiffuse;
-uniform vec3 viewPos;
-uniform vec3 fogColor;
-uniform float fogDensity;
-out vec4 finalColor;
-void main() {
-    vec3 color = texture(texture0, fragTexCoord).rgb * fragColor.rgb * colDiffuse.rgb;
-    float fogDist = length(viewPos - fragPos);
-    float fogAmount = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);
-    finalColor = vec4(mix(color, fogColor, clamp(fogAmount, 0.0, 1.0)),
-                      fragColor.a * colDiffuse.a);
-}
-)GLSL";
-#else
-constexpr const char* kTexUnlitFrag = R"GLSL(#version 330
-in vec2 fragTexCoord;
-in vec4 fragColor;
-in vec3 fragPos;
-uniform sampler2D texture0;
-uniform vec4 colDiffuse;
-uniform vec3 viewPos;
-uniform vec3 fogColor;
-uniform float fogDensity;
-out vec4 finalColor;
-void main() {
-    vec3 color = texture(texture0, fragTexCoord).rgb * fragColor.rgb * colDiffuse.rgb;
-    float fogDist = length(viewPos - fragPos);
-    float fogAmount = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);
-    finalColor = vec4(mix(color, fogColor, clamp(fogAmount, 0.0, 1.0)),
-                      fragColor.a * colDiffuse.a);
-}
-)GLSL";
-#endif
+#include "surface_material.inc"
+#include "sun_shadow.inc"
 
 // 只给 APEX_RENDER_STATS 用的同步点。raylib/rlgl 没有导出 glFinish，而"这帧到底
 // 画了多久"必须有它：没有同步就只能量到提交（GPU 还在后面排队）。从 opengl32.dll
@@ -313,13 +85,15 @@ struct RaylibBackend::Impl {
     std::unordered_map<TextureHandle, ::Texture2D> textures;
     MeshHandle nextMesh = 1;
     TextureHandle nextTexture = 1;
+    SunShadow shadow;
+    bool recording = false;
+    ::Matrix cameraVP{};
+    std::unordered_map<TextureHandle, SurfaceMaps> details;
+    std::vector<SurfaceUniforms> uniforms;
     ::Shader litShader{};
     ::Shader colorShader{};
-    // 贴图 + 不打光（地面用，见 kTexUnlitFrag）。
+    // 地面烘焙材质。
     ::Shader texUnlitShader{};
-    int litViewPosLoc = -1;
-    int colorViewPosLoc = -1;
-    int texUnlitViewPosLoc = -1;
     bool shadows = true;
     Environment env;            // 最近一次 SetEnvironment 收到的那份
     bool envSet = false;
@@ -348,7 +122,7 @@ bool RaylibBackend::Init(int width, int height, const std::string& title) {
     ClampToScreen(width, height);
     // 抗锯齿（V4-P8）：raylib 的 MSAA 是**窗口创建提示**，必须在 InitWindow 之前
     // 设；之后再设完全无效（只有建上下文时才会读）。4x 让几何与 2D 图元的边缘在
-    // 默认帧缓冲里就被多重采样，呈现时由驱动解析——本项目没有后处理链/渲染纹理，
+    // 默认帧缓冲里就被多重采样，呈现时由驱动解析——阴影贴图独立采样，
     // 所以这是唯一"零额外 pass"就能拿到的 AA。代价是默认帧缓冲变成多重采样，
     // 填充带宽上升（见 APEX_RENDER_STATS 的 p50 对比）。APEX_MSAA=0 关闭，A/B 用。
     const char* msaaEnv = std::getenv("APEX_MSAA");
@@ -381,22 +155,19 @@ bool RaylibBackend::Init(int width, int height, const std::string& title) {
     impl_->cameraDesc.fovYDeg = 50.f;
     // Lit material used by textured meshes; built once and shared. Loaded from
     // embedded GLSL so no shader files must ship (Web + desktop).
-    impl_->litShader = LoadShaderFromMemory(kLitVert, kLitFrag);
-    impl_->litViewPosLoc = GetShaderLocation(impl_->litShader, "viewPos");
-    impl_->colorShader = LoadShaderFromMemory(kColorVert, kColorFrag);
-    impl_->colorViewPosLoc = GetShaderLocation(impl_->colorShader, "viewPos");
-    // 地面：贴图 × 顶点色 + 雾，不打光。复用 lit 的顶点着色器（它已输出
-    // fragTexCoord / fragColor / fragPos），只换片元。
-    impl_->texUnlitShader = LoadShaderFromMemory(kLitVert, kTexUnlitFrag);
-    impl_->texUnlitViewPosLoc = GetShaderLocation(impl_->texUnlitShader, "viewPos");
-    // 着色器编译失败时 raylib 只打一条 warning，然后 shader.id == 0：那种情况下
-    // 我们退回默认（无光照、无雾）着色器，画面还是能开，但天光不会生效。把这件事
-    // 说出来，免得"改了 environment.csv 没反应"变成一个谜。
-    if (impl_->litShader.id == 0 || impl_->colorShader.id == 0) {
-        std::fprintf(stderr, "render: 着色器编译失败（lit=%u color=%u），退回默认着色器："
-                             "方向光与雾不会生效\n",
-                     impl_->litShader.id, impl_->colorShader.id);
+    impl_->litShader = SurfaceShader("");
+    impl_->colorShader = SurfaceShader("#define VERTEX_ONLY\n");
+    // 地面保留烘焙漫反射，只叠加法线差值和高光。
+    impl_->texUnlitShader = SurfaceShader("#define BAKED\n");
+    for (auto shader : {impl_->litShader, impl_->colorShader, impl_->texUnlitShader}) {
+        if (!shader.id || shader.id == rlGetShaderIdDefault()) {
+            std::fprintf(stderr, "render: surface shader compilation failed\n");
+            Shutdown();
+            return false;
+        }
+        impl_->uniforms.emplace_back(shader);
     }
+    impl_->shadow.init();
     // 帧时采样默认关闭：`--bench` / `--stress` 用的是 NullBackend（一个像素都不画），
     // 所以"贴图 + 天光改完 240 Hz 还够不够"只能在真渲染循环里量。打开后每帧记一次
     // BeginFrame→EndFrame 的墙钟，退出时打 p50/p99（这是 CPU 侧提交流程的时间，
@@ -436,6 +207,9 @@ void RaylibBackend::Shutdown() {
     impl_->meshes.clear();
     for (auto& [handle, texture] : impl_->textures) UnloadTexture(texture);
     impl_->textures.clear();
+    for (auto& entry : impl_->details) entry.second.unload();
+    if (impl_->shadow.target.id) rlUnloadFramebuffer(impl_->shadow.target.id);
+    if (impl_->texUnlitShader.id) UnloadShader(impl_->texUnlitShader);
     if (impl_->litShader.id != 0) UnloadShader(impl_->litShader);
     if (impl_->colorShader.id != 0) UnloadShader(impl_->colorShader);
     delete impl_;
@@ -498,45 +272,41 @@ void RaylibBackend::BeginFrame() {
 
 void RaylibBackend::BeginScene() {
     if (impl_->statsEnabled) impl_->sceneStartSeconds = ::GetTime();
+    auto& pass = impl_->shadow;
+    const auto& env = impl_->env;
+    impl_->recording = impl_->shadows && pass.target.id && env.sunIntensity > 0.f && env.sunDir[1] > 0.f;
     ::BeginMode3D(impl_->camera);
-    // Push the shared lit-material uniforms for this frame. SetShaderValue
-    // writes to the currently-bound program, so bind the lit shader first; the
-    // values persist on the program and DrawMesh's textured path reuses them.
-    // 两个着色器吃到同一份天光：方向光/强度/环环境色给 lit，雾两边都给。
-    auto pushCommon = [&](::Shader& shader, int viewPosLoc) {
-        if (shader.id == 0) return;
-        const ::Vector3 camPos = impl_->camera.position;
-        SetShaderValue(shader, viewPosLoc, &camPos, SHADER_UNIFORM_VEC3);
-        SetShaderValue(shader, GetShaderLocation(shader, "fogColor"), &impl_->fogColor[0],
-                       SHADER_UNIFORM_VEC3);
-        SetShaderValue(shader, GetShaderLocation(shader, "fogDensity"), &impl_->fogDensity,
-                       SHADER_UNIFORM_FLOAT);
-    };
-    ::BeginShaderMode(impl_->litShader);
-    pushCommon(impl_->litShader, impl_->litViewPosLoc);
-    if (impl_->litShader.id != 0) {
-        SetShaderValue(impl_->litShader, GetShaderLocation(impl_->litShader, "lightDir"),
-                       &impl_->env.sunDir[0], SHADER_UNIFORM_VEC3);
-        const float intensity = impl_->env.sunIntensity;
-        SetShaderValue(impl_->litShader, GetShaderLocation(impl_->litShader, "lightColor"),
-                       &kDefaultLightColor[0], SHADER_UNIFORM_VEC3);
-        SetShaderValue(impl_->litShader, GetShaderLocation(impl_->litShader, "lightIntensity"),
-                       &intensity, SHADER_UNIFORM_FLOAT);
-        SetShaderValue(impl_->litShader, GetShaderLocation(impl_->litShader, "ambientColor"),
-                       &impl_->env.ambient[0], SHADER_UNIFORM_VEC3);
+    impl_->cameraVP = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
+    const int enabled = impl_->recording;
+    for (const auto& u : impl_->uniforms) {
+        auto set = [&](int loc, const void* value, int type) {
+            if (loc >= 0) SetShaderValue(u.shader, loc, value, type);
+        };
+        set(u.view, &impl_->camera.position, SHADER_UNIFORM_VEC3);
+        set(u.fog, impl_->fogColor, SHADER_UNIFORM_VEC3);
+        set(u.density, &impl_->fogDensity, SHADER_UNIFORM_FLOAT);
+        set(u.light, env.sunDir, SHADER_UNIFORM_VEC3);
+        set(u.color, kDefaultLightColor, SHADER_UNIFORM_VEC3);
+        set(u.intensity, &env.sunIntensity, SHADER_UNIFORM_FLOAT);
+        set(u.ambient, env.ambient, SHADER_UNIFORM_VEC3);
+        set(u.skyTop, env.skyTop, SHADER_UNIFORM_VEC3);
+        set(u.skyBottom, env.skyBottom, SHADER_UNIFORM_VEC3);
+        set(u.shadows, &enabled, SHADER_UNIFORM_INT);
     }
-    ::EndShaderMode();
-    ::BeginShaderMode(impl_->colorShader);
-    pushCommon(impl_->colorShader, impl_->colorViewPosLoc);
-    ::EndShaderMode();
-    // 地面那条 unlit 贴图通路也吃雾（viewPos/fogColor/fogDensity），否则远处的地面
-    // 不跟着雾走，天与地接缝处会露出一条硬边。
-    ::BeginShaderMode(impl_->texUnlitShader);
-    pushCommon(impl_->texUnlitShader, impl_->texUnlitViewPosLoc);
-    ::EndShaderMode();
 }
 
 void RaylibBackend::EndScene() {
+    if (impl_->recording) {
+        ::EndMode3D();
+        auto& pass = impl_->shadow;
+        pass.render(impl_->camera, impl_->env.sunDir, impl_->models);
+        impl_->recording = false;
+        ::BeginMode3D(impl_->camera);
+        for (const auto& u : impl_->uniforms) SetShaderValueMatrix(u.shader, u.sunVP, pass.vp);
+        for (const auto& d : pass.draws)
+            DrawMesh(d.mesh, d.transform, d.tint, d.texture, d.baked, d.twoSided);
+        pass.draws.clear();
+    }
     ::EndMode3D();
     if (impl_->statsEnabled) {
         // 先等 GPU 画完再读时间，否则量到的是提交延迟。
@@ -636,6 +406,7 @@ MeshHandle RaylibBackend::CreateMesh(const MeshData& data) {
     ::Model model = LoadModelFromMesh(mesh);
     const MeshHandle handle = impl_->nextMesh++;
     impl_->models[handle] = model;
+    impl_->shadow.bounds[handle] = GetMeshBoundingBox(mesh);
     return handle;
 }
 
@@ -644,6 +415,7 @@ void RaylibBackend::DestroyMesh(MeshHandle handle) {
     if (it == impl_->models.end()) return;
     UnloadModel(it->second);
     impl_->models.erase(it);
+    impl_->shadow.bounds.erase(handle);
 }
 
 TextureHandle RaylibBackend::CreateTexture(const TextureData& data) {
@@ -669,6 +441,14 @@ TextureHandle RaylibBackend::CreateTexture(const TextureData& data) {
         ::SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
     }
     const TextureHandle handle = impl_->nextTexture++;
+    const auto detail = SurfaceDetail(data);
+    if (!detail.normal.id || !detail.arm.id) {
+        detail.unload();
+        UnloadTexture(tex);
+        std::fprintf(stderr, "render: material upload failed\n");
+        return kInvalidTexture;
+    }
+    impl_->details[handle] = detail;
     impl_->textures[handle] = tex;
     return handle;
 }
@@ -677,14 +457,23 @@ void RaylibBackend::DestroyTexture(TextureHandle handle) {
     const auto it = impl_->textures.find(handle);
     if (it == impl_->textures.end()) return;
     UnloadTexture(it->second);
+    impl_->details.at(handle).unload();
+    impl_->details.erase(handle);
     impl_->textures.erase(it);
 }
 
 void RaylibBackend::DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
                              TextureHandle texture, bool unlit, bool twoSided) {
+    if (impl_->recording) {
+        impl_->shadow.draws.push_back({handle, transform, tint, texture, unlit, twoSided});
+        return;
+    }
     const auto it = impl_->models.find(handle);
     if (it == impl_->models.end()) return;
     ::Model& model = it->second;
+
+    const auto world = ModelMatrix(transform);
+    if (OutsideClip(impl_->shadow.bounds.at(handle), MatrixMultiply(world, impl_->cameraVP))) return;
 
     // QA 旋钮：rlgl 在 rlglInit 里就把 GL_CULL_FACE 打开了，整个场景都用背面剔除画。
     // 关掉它能一眼区分"几何本身缺面"和"三角形绕序反了被剔掉"——后者一关就变实，
@@ -698,50 +487,31 @@ void RaylibBackend::DrawMesh(MeshHandle handle, const Transform& transform, cons
         ::rlEnableBackfaceCulling();
     }
 
-    // Rebuild the model matrix from our transform each draw. raylib's Matrix
-    // aggregate order is the matrix written row by row (translation in the
-    // 4th slot of the first three rows) — TransformToMatrix matches it.
-    float m[16];
-    TransformToMatrix(transform, m);
-    model.transform = {m[0], m[1], m[2],  m[3],
-                       m[4], m[5], m[6],  m[7],
-                       m[8], m[9], m[10], m[11],
-                       m[12], m[13], m[14], m[15]};
-
-    // Textured meshes use the shared lit material (diffuse + specular); the
-    // default material is unlit. Restore the prior material so the model stays
-    // reusable for both paths (e.g. the squashed shadow draw).
-    const ::Shader prevShader = model.materials[0].shader;
-    const ::Texture2D prevTex = model.materials[0].maps[MATERIAL_MAP_ALBEDO].texture;
-    bool switched = false;
-    if (texture != kInvalidTexture) {
-        const auto tit = impl_->textures.find(texture);
-        if (tit != impl_->textures.end()) {
-            // 地面走 unlit（贴图 × 顶点色），方向和太阳已经烘在顶点色里了。
-            ::Shader& shader = unlit ? impl_->texUnlitShader : impl_->litShader;
-            if (shader.id != 0) {
-                model.materials[0].shader = shader;
-                model.materials[0].maps[MATERIAL_MAP_ALBEDO].texture = tit->second;
-                switched = true;
-            }
-        }
-    } else if (impl_->colorShader.id != 0) {
-        // 顶点色路径：只加雾，不打光（路面颜色是烘好的，打光会改变观感）。
-        model.materials[0].shader = impl_->colorShader;
-        switched = true;
+    // Each upload owns one mesh with a white default material. Bind the
+    // shared textures for this call only. Keep model.transform immutable.
+    auto material = model.materials[0];
+    auto* maps = material.maps;
+    const auto albedo = maps[MATERIAL_MAP_ALBEDO];
+    material.shader = impl_->colorShader;
+    if (const auto tex = impl_->textures.find(texture); tex != impl_->textures.end()) {
+        material.shader = unlit ? impl_->texUnlitShader : impl_->litShader;
+        maps[MATERIAL_MAP_ALBEDO].texture = tex->second;
+        const auto& detail = impl_->details.at(texture);
+        maps[MATERIAL_MAP_NORMAL].texture = detail.normal;
+        maps[MATERIAL_MAP_METALNESS].texture = detail.arm;
     }
-    DrawModel(model, {0.f, 0.f, 0.f}, 1.f, ToRaylib(tint));
-    if (switched) {
-        model.materials[0].shader = prevShader;
-        model.materials[0].maps[MATERIAL_MAP_ALBEDO].texture = prevTex;
-    }
-    // Restore identity so the next frame's transform starts clean.
-    model.transform = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f,
-                       0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f};
+    maps[MATERIAL_MAP_ALBEDO].color = ToRaylib(tint);
+    maps[MATERIAL_MAP_OCCLUSION].texture = impl_->shadow.target.depth;
+    ::DrawMesh(model.meshes[0], material, world);
+    maps[MATERIAL_MAP_ALBEDO] = albedo;
+    maps[MATERIAL_MAP_NORMAL].texture = {};
+    maps[MATERIAL_MAP_METALNESS].texture = {};
+    maps[MATERIAL_MAP_OCCLUSION].texture = {};
 }
 
 void RaylibBackend::DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
                                    const Color& tint) {
+    if (impl_->recording) return;
     const auto it = impl_->models.find(handle);
     if (it == impl_->models.end()) return;
     ::Model& model = it->second;
@@ -798,7 +568,15 @@ double RaylibBackend::TimeSeconds() const { return ::GetTime(); }
 float RaylibBackend::FrameTime() const { return ::GetFrameTime(); }
 
 void RaylibBackend::CaptureScreenshot(const std::string& path) {
+    // TakeScreenshot prepends the working directory even to absolute paths.
+#if defined(__EMSCRIPTEN__)
     ::TakeScreenshot(path.c_str());
+#else
+    auto image = LoadImageFromScreen();
+    if (!ExportImage(image, path.c_str()))
+        std::fprintf(stderr, "render: failed to save %s\n", path.c_str());
+    UnloadImage(image);
+#endif
 }
 
 }  // namespace apex

@@ -13,11 +13,11 @@ namespace apex {
 namespace {
 
 constexpr Color kFocus{0.55f, 0.85f, 1.f, 1.f};
-constexpr Color kRow{0.60f, 0.60f, 0.62f, 1.f};
-constexpr Color kDisabled{0.32f, 0.32f, 0.34f, 1.f};
+constexpr Color kRow{0.79f, 0.84f, 0.91f, 1.f};
+constexpr Color kDisabled{0.48f, 0.52f, 0.59f, 1.f};
 constexpr Color kFieldBg{0.14f, 0.15f, 0.18f, 1.f};
 constexpr Color kFieldFocus{0.25f, 0.45f, 0.6f, 1.f};
-constexpr Color kPanel{0.f, 0.f, 0.f, 0.55f};
+constexpr Color kPanel{0.02f, 0.04f, 0.09f, 0.70f};
 
 bool IsFocusable(UiKind kind) {
     return kind == UiKind::Button || kind == UiKind::Value || kind == UiKind::Digits ||
@@ -182,9 +182,33 @@ UiAction UiController::Update(UiScreen& screen, const InputState& in) {
 void UiController::Draw(const UiScreen& screen, IRenderer& renderer) const {
     const float w = static_cast<float>(renderer.ScreenWidth());
     const float h = static_cast<float>(renderer.ScreenHeight());
-    if (screen.dimBackground) renderer.DrawRect2D(0.f, 0.f, w, h, kPanel);
+    // Screens that own their backdrop (LAN) keep their explicit positions.
+    // Measure a single panel and fit both columns inside the safe area.
+    float x = screen.x;
+    float column = screen.valueColumnX;
+    float content = renderer.MeasureText2D(screen.title, screen.titleSize).x;
+    float labelWidth = 0.f, valueWidth = 0.f;
+    for (const auto& row : screen.widgets) {
+        labelWidth = std::max(labelWidth, renderer.MeasureText2D("> " + row.label, row.size).x);
+        if (row.kind == UiKind::Value)
+            valueWidth = std::max(valueWidth, renderer.MeasureText2D(row.value, row.size).x);
+    }
+    if (screen.dimBackground) {
+        const float margin = std::min(32.f, w * .04f);
+        if (valueWidth > 0.f) {
+            column = std::max(labelWidth + 16.f, column - valueWidth);
+            content = std::max(content, column + valueWidth);
+        }
+        content = std::max(content, labelWidth);
+        x = std::max(margin, (w - content) * .5f);
+        const float top = std::max(0.f, screen.y - 20.f);
+        const float bottom = screen.rowStartY + screen.rowHeight * screen.widgets.size() + 12.f;
+        renderer.DrawRect2D(0.f, 0.f, w, h, {0.02f, 0.04f, 0.09f, 0.40f});
+        renderer.DrawRect2D(x - margin, top, content + 2 * margin, bottom - top, kPanel);
+        renderer.DrawRect2D(x - margin, top, content + 2 * margin, 3.f, kFocus);
+    }
     if (!screen.title.empty()) {
-        renderer.DrawText2D(screen.title, screen.x, screen.y, screen.titleSize, Color::White());
+        renderer.DrawText2D(screen.title, x, screen.y, screen.titleSize, Color::White());
     }
 
     float y = screen.rowStartY;
@@ -193,46 +217,56 @@ void UiController::Draw(const UiScreen& screen, IRenderer& renderer) const {
                                ? widget.color
                                : (widget.enabled ? kRow : kDisabled);
         const Color color = widget.focused && widget.enabled ? kFocus : base;
+        if (widget.focused && widget.enabled && IsFocusable(widget.kind)) {
+            const float pad = std::max(0.f, (screen.rowHeight - widget.size) * .35f);
+            const float label = renderer.MeasureText2D("> " + widget.label, widget.size).x;
+            const float value = widget.kind == UiKind::Value
+                ? column + renderer.MeasureText2D(widget.value, widget.size).x : 0.f;
+            const float width = std::min(w - x, std::max(label, value) + 20.f);
+            renderer.DrawRect2D(x - 8.f, y - pad, width, widget.size + 2.f * pad,
+                                {0.11f, 0.31f, 0.49f, 0.72f});
+            renderer.DrawRect2D(x - 8.f, y - pad, 3.f, widget.size + 2.f * pad, kFocus);
+        }
         switch (widget.kind) {
             case UiKind::Header:
-                renderer.DrawText2D(widget.label, screen.x, y, widget.size, base);
+                renderer.DrawText2D(widget.label, x, y, widget.size, base);
                 break;
             case UiKind::Label:
-                renderer.DrawText2D(widget.label, screen.x, y, widget.size, color);
+                renderer.DrawText2D(widget.label, x, y, widget.size, color);
                 break;
             case UiKind::Button:
-                renderer.DrawText2D((widget.focused ? "> " : "  ") + widget.label, screen.x, y,
+                renderer.DrawText2D((widget.focused ? "> " : "  ") + widget.label, x, y,
                                     widget.size, color);
                 break;
             case UiKind::Value:
-                renderer.DrawText2D((widget.focused ? "> " : "  ") + widget.label, screen.x, y,
+                renderer.DrawText2D((widget.focused ? "> " : "  ") + widget.label, x, y,
                                     widget.size, color);
-                renderer.DrawText2D(widget.value, screen.x + screen.valueColumnX, y, widget.size,
+                renderer.DrawText2D(widget.value, x + column, y, widget.size,
                                     widget.focused ? kFocus : Color::White());
                 break;
             case UiKind::Digits: {
-                renderer.DrawText2D(widget.label, screen.x, y, widget.size, color);
+                renderer.DrawText2D(widget.label, x, y, widget.size, color);
                 const float boxY = y + widget.size + 8.f;
                 for (int i = 0; i < std::max(1, widget.digits); ++i) {
                     const bool sel = widget.focused && i == widget.subCursor;
                     const bool has = i < static_cast<int>(widget.value.size());
                     const char digit = has ? widget.value[static_cast<std::size_t>(i)] : '0';
-                    renderer.DrawRect2D(screen.x + 64.f * i, boxY, 52.f, 60.f,
+                    renderer.DrawRect2D(x + 64.f * i, boxY, 52.f, 60.f,
                                         sel ? kFieldFocus : kFieldBg);
                     const std::string one(1, digit);
-                    renderer.DrawText2D(one, screen.x + 16.f + 64.f * i, boxY + 10.f,
+                    renderer.DrawText2D(one, x + 16.f + 64.f * i, boxY + 10.f,
                                         widget.size + 12, Color::White());
                 }
                 break;
             }
             case UiKind::TextField: {
-                renderer.DrawText2D(widget.label, screen.x, y, widget.size, color);
+                renderer.DrawText2D(widget.label, x, y, widget.size, color);
                 const float boxY = y + widget.size + 8.f;
                 const float boxW = std::max(220.f, 18.f * static_cast<float>(widget.digits));
-                renderer.DrawRect2D(screen.x, boxY, boxW, 44.f,
+                renderer.DrawRect2D(x, boxY, boxW, 44.f,
                                     widget.focused ? kFieldFocus : kFieldBg);
                 renderer.DrawText2D(widget.value + (widget.focused ? "_" : ""),
-                                    screen.x + 12.f, boxY + 10.f, widget.size, Color::White());
+                                    x + 12.f, boxY + 10.f, widget.size, Color::White());
                 break;
             }
         }
@@ -240,7 +274,10 @@ void UiController::Draw(const UiScreen& screen, IRenderer& renderer) const {
     }
 
     if (!screen.hint.empty()) {
-        renderer.DrawText2D(screen.hint, screen.x, h - 60.f, 18, Color::DarkGray());
+        const float hintWidth = renderer.MeasureText2D(screen.hint, 18).x;
+        const float left = screen.dimBackground ? (w - hintWidth) * .5f : x;
+        renderer.DrawRect2D(left - 8.f, h - 64.f, hintWidth + 16.f, 26.f, kPanel);
+        renderer.DrawText2D(screen.hint, left, h - 60.f, 18, kRow);
     }
 }
 

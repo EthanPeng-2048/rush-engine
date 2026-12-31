@@ -54,7 +54,8 @@ struct Asset {
     float length = 0.f;
     float width = 0.f;
     float height = 0.f;
-    TextureHandle white = kInvalidTexture;
+    TextureHandle paint = kInvalidTexture;
+    TextureHandle rubber = kInvalidTexture;
 };
 
 Asset& StateFor(CarAppearance appearance) {
@@ -222,7 +223,18 @@ bool Load(IRenderer& renderer, Asset& asset, CarAppearance appearance) {
     texture.width = 1;
     texture.height = 1;
     texture.pixels = white;
-    asset.white = renderer.CreateTexture(texture);
+    // CVB1 carries vertex colours, no material UVs. Supply uniform
+    // dielectric surfaces rather than inventing a UV layout. Roughness is
+    // an art direction choice, not measured tyre or paint data.
+    const std::uint8_t paint[4] = {255, 90, 0, 255};
+    const std::uint8_t rubber[4] = {255, 210, 0, 255};
+    texture.arm = paint;
+    asset.paint = renderer.CreateTexture(texture);
+    texture.arm = rubber;
+    asset.rubber = renderer.CreateTexture(texture);
+    if (!asset.paint || !asset.rubber) {
+        std::fprintf(stderr, "car: material upload failed; using vertex colour fallback\n");
+    }
     asset.ok = true;
     return true;
 }
@@ -268,7 +280,7 @@ bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance, const CarDrawI
         }
     }
     for (MeshHandle mesh : asset.body) {
-        renderer.DrawMesh(mesh, body, tint, asset.white, false, true);
+        renderer.DrawMesh(mesh, body, tint, asset.paint, false, true);
     }
 
     for (int i = 0; i < kWheelCount; ++i) {
@@ -286,7 +298,7 @@ bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance, const CarDrawI
                                 asset.hub[static_cast<std::size_t>(i)].z});
         wheel.rotation = rotation;
         for (MeshHandle mesh : asset.wheels[static_cast<std::size_t>(i)]) {
-            renderer.DrawMesh(mesh, wheel, tint, asset.white, false, true);
+            renderer.DrawMesh(mesh, wheel, tint, asset.rubber, false, true);
         }
     }
     return true;

@@ -4,6 +4,7 @@ module;
 #include <chrono>
 #include <cmath>
 #include <expected>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -23,7 +24,8 @@ namespace {
 
 std::mutex g_nameMutex;
 std::unordered_map<std::string, uint32_t> g_nameToId;
-std::vector<std::string> g_idToName;
+// InputNameOf returns views past unlock. Appends must preserve references.
+std::deque<std::string> g_idToName;
 
 }  // namespace
 
@@ -420,14 +422,15 @@ void InputSystem::RunRecognizers(const RawFrame& frame, double tSec) {
 }
 
 void InputSystem::Consume(InputState& out) {
-    // Continuous holds come from the action map (last recognized value).
-    out.throttle = Clampf(ActionValue("throttle"), 0.f, 1.f);
-    out.brake = Clampf(ActionValue("brake"), 0.f, 1.f);
-    out.steer = Clampf(ActionValue("steer"), -1.f, 1.f);
-    out.handbrake = ActionValue("handbrake") > 0.5f;
-    out.reverse = ActionValue("reverse") > 0.5f;
-    out.overtake = ActionValue("overtake") > 0.5f;
-    out.lookBack = ActionValue("lookback") > 0.5f;
+    // IDs are process-wide and never recycled. Intern before locking the
+    // action map, then sample every axis from the same recognizer tick.
+    static const auto throttle = InternInputName("throttle");
+    static const auto brake = InternInputName("brake");
+    static const auto steer = InternInputName("steer");
+    static const auto handbrake = InternInputName("handbrake");
+    static const auto reverse = InternInputName("reverse");
+    static const auto overtake = InternInputName("overtake");
+    static const auto look = InternInputName("lookback");
 
     // One-shot edges: fold every event since the last Consume.
     out.drsToggle = false;
@@ -449,6 +452,17 @@ void InputSystem::Consume(InputState& out) {
     // earlier, so this is only a safety net).
     {
         std::lock_guard lock(mutex_);
+        auto value = [&](uint32_t key) {
+            for (const auto& [id, v] : actionMap_) if (id == key) return v;
+            return 0.f;
+        };
+        out.throttle = Clampf(value(throttle), 0.f, 1.f);
+        out.brake = Clampf(value(brake), 0.f, 1.f);
+        out.steer = Clampf(value(steer), -1.f, 1.f);
+        out.handbrake = value(handbrake) > 0.5f;
+        out.reverse = value(reverse) > 0.5f;
+        out.overtake = value(overtake) > 0.5f;
+        out.lookBack = value(look) > 0.5f;
         for (const std::uint32_t cp : pendingText_) {
             char utf8[4];
             int len = 0;
