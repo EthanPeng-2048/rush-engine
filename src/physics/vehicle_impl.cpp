@@ -202,38 +202,56 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
         kappaFree - cImp * fFreeSigned / std::max(0.25f, 1.f + cImp * kSecant);
 
     // 合成滑移与力：模长走同一条曲线，方向沿滑移方向（摩擦圆）。
-    const float sigma = std::sqrt(kappaStar * kappaStar + tanA * tanA);
-    const float fMag = peak * curve(sigma);
-    const float fx = sigma > 1e-6f ? fMag * (kappaStar / sigma) : 0.f;
+    //
+    // 解两次而不是一次：轮子被刹车握住的子步里，力必须按**实际轮速**（ω=0，
+    // 即 κ_lock = −v/vRef）重算。只把 ω 钳到 0、力却仍用锁定前那个 κ，下一步
+    // 轮胎反力又把轮子推成正转，于是 κ 反号、力反号 —— 实测这就是"踩着刹车
+    // 以 0.07 m/s 无限蠕行、10 s 漂 0.21 m"的成因
+    // （docs/feel-metrics.md §6 O-2 补正三）。
+    struct Contact {
+        float fx = 0.f;
+        float fy = 0.f;
+        float sigma = 0.f;
+        float fMag = 0.f;
+    };
+    const auto solveContact = [&](float kappaLong) {
+        Contact c;
+        c.sigma = std::sqrt(kappaLong * kappaLong + tanA * tanA);
+        c.fMag = peak * curve(c.sigma);
+        c.fx = c.sigma > 1e-6f ? c.fMag * (kappaLong / c.sigma) : 0.f;
+        const float latDir = c.sigma > 1e-6f ? tanA / c.sigma : 0.f;
+        c.fy = Clampf(-c.fMag * latDir - params_.camberCoef * verticalLoad * camberLean,
+                      -1.15f * peak, 1.15f * peak);
+        return c;
+    };
+    Contact contact = solveContact(kappaStar);
 
     if (!slaved) {
-        omega_ = omegaFree - dt * fx * r / Iw;
-        omega_ = Clampf(omega_, -260.f, 260.f);
-        // Service brakes hold the wheel against the rolling direction: no spin
-        // reversal while braking forward (or backward) motion.
-        if (brakeForce > 1.f && vLong > 0.5f) omega_ = std::max(omega_, 0.f);
-        if (brakeForce > 1.f && vLong < -0.5f) omega_ = std::min(omega_, 0.f);
+        const float omegaTire = omegaFree - dt * contact.fx * r / Iw;
+        // 刹车是单向的：能把轮子刹停，永远不能把它拖着倒转 —— 而且这条在**任何
+        // 速度**都成立。旧写法把它门在 |vLong| > 0.5 m/s 上，于是步行速度以下
+        // 刹车把轮子倒拖、轮胎反力再把刚停住的车推开，踩着刹车根本停不下来。
+        // spinSign 是刹车抵抗的方向，结果越过零就是倒转。
+        if (brakeForce > 1.f && omegaTire * spinSign < 0.f) {
+            omega_ = 0.f;
+            contact = solveContact((0.f - vLong) / vRef);
+        } else {
+            omega_ = Clampf(omegaTire, -260.f, 260.f);
+        }
     }
 
     // Reported slip must use the wheel speed actually in effect: for slaved
     // wheels that is the commanded crank speed, not the stale internal spin
     // (which would read a permanent lock). TCS/ESC/ABS consume this.
     const float kappa = (omegaEff * r - vLong) / vRef;
-    const float latDir = sigma > 1e-6f ? tanA / sigma : 0.f;
 
-    // --- Lateral force ---------------------------------------------------
-    // 同一条曲线的侧向分量（−F·sinθ）。力沿 `right`（+X 底盘 = 几何左），所以它
-    // 反抗 vLat；camber 推力朝向轮顶倾倒方向。纯侧滑时与旧实现恒等。
-    float fyLat = -fMag * latDir - params_.camberCoef * verticalLoad * camberLean;
-    fyLat = Clampf(fyLat, -1.15f * peak, 1.15f * peak);
+    out.force = forward * contact.fx + right * contact.fy;
 
-    out.force = forward * fx + right * fyLat;
-
-    // Self-aligning yaw moment: lateral force times caster trail. fyLat runs
-    // along `right` (+X = geometric left), so a right-hand turn (fyLat < 0)
-    // emits a positive (restoring) up-yaw moment — sign convention: right
-    // turn is negative yaw, alignment adds positive yaw.
-    out.alignMoment = -fyLat * casterTrail;
+    // Self-aligning yaw moment: lateral force times caster trail. The lateral
+    // force runs along `right` (+X = geometric left), so a right-hand turn
+    // (fy < 0) emits a positive (restoring) up-yaw moment — sign convention:
+    // right turn is negative yaw, alignment adds positive yaw.
+    out.alignMoment = -contact.fy * casterTrail;
 
     // Wear accrues from sliding dissipation.
     const float sliding = std::fabs(vLong * kappa) + std::fabs(vLat * tanA);
@@ -1322,7 +1340,18 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
         }
 
         float brakeForce = brakePerWheel_[i];
-        if (params_.assists.absLevel != AssistLevel::Off && brakeForce > 1.f) {
+        // ABS modulates on κ, and κ is only defined while the contact speed is
+        // above the tire's slip-denominator floor: below it the reported slip is
+        // an artifact of that normalization, and releasing against the artifact
+        // just runs the pads in a 240 Hz release/apply cycle that never lets the
+        // car stop (docs/feel-metrics.md §6 O-2 补正三). Real ABS drops out at
+        // walking pace for the same reason. The gate is the model's own number,
+        // so it introduces no new tuning constant.
+        const float contactSpeedLong = std::fabs(Dot(c.contactVelocity, wheelForward));
+        const float slipDenom = IsFront(i) ? params_.frontTire.slipDenomFloor
+                                           : params_.rearTire.slipDenomFloor;
+        if (params_.assists.absLevel != AssistLevel::Off && brakeForce > 1.f &&
+            contactSpeedLong > slipDenom) {
             brakeForce *= aid.absBrakeScale[i];
         }
 
