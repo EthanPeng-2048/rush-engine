@@ -46,7 +46,7 @@ struct VideoConfig {
     int width = 1280;
     int height = 720;
     int fpsLimit = 0;       // 0 = uncapped
-    bool shadows = true;    // quality: simple ground shadows
+    bool shadows = true;    // directional depth or fallback footprint
 };
 
 // Triangle mesh in engine-agnostic form. Winding is counter-clockwise.
@@ -69,6 +69,9 @@ struct TextureData {
     int width = 0;
     int height = 0;
     const uint8_t* pixels = nullptr;
+    // Optional linear RGBA8 maps matching the albedo dimensions and lifetime.
+    const uint8_t* normalGL = nullptr;
+    const uint8_t* arm = nullptr; // RGB = ambient occlusion, roughness, metallic
 };
 
 // Decode a compressed image payload (PNG/JPG) into RGBA8 pixels (stb_image).
@@ -251,15 +254,12 @@ public:
     // Draw a mesh. When `texture` is set, the mesh's albedo is sampled from it
     // and a lit material is applied (diffuse + specular); when it is
     // kInvalidTexture the mesh falls back to the unlit vertex-color path.
-    // unlit：带贴图但不打光。地面（沥青/草地）的顶点色是"材质色 ÷ 贴图均值 × 方向光"
-    // ——反照率来自 materials.csv，天气来自 environment.csv，都在构建期烘好了；运行时
-    // 再走 lit 会把反照率乘上 ambient + N·L（×1.4 左右）并盖一层加法高光，路面发白、
-    // 纹理细节被面纱糊平。贴图只提供细节，不参与光照。
+    // unlit selects baked diffuse. Raylib adds tangent-space detail,
+    // specular and sun visibility without applying diffuse lighting twice.
     virtual void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
                           TextureHandle texture = kInvalidTexture, bool unlit = false,
                           bool twoSided = false) = 0;
-    // Cheap quality-option shadow: squashes the mesh onto the ground plane at
-    // groundY (top-down footprint) and draws it translucent dark.
+    // Fallback footprint. Ignored while the directional depth pass is active.
     virtual void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
                                 const Color& tint) = 0;
 
@@ -417,9 +417,9 @@ private:
 // 真的画进一张 CPU 像素缓冲，所以远程会话断开 / 锁屏（raylib 的 InitWindow 直接
 // 报 "Failed to initialize platform"）时 `--shot` 与视觉门禁仍然能出图。
 //
-// 与 RaylibBackend 的**像素级对齐**是契约，不是巧合：
+// 与 RaylibBackend 共用投影和布局约定，CPU 截图只验几何与排版。
 //   - 透视相机用 raylib 的 near/far（0.01 / 1000），屏幕 y 向下；
-//   - 两条着色通路照抄 raylib_impl.cpp 里的 GLSL：带贴图的走 lit
+//   - 软件近似保留旧通路：带贴图的走 lit
 //     （ambient + N·L + H 的 40 次幂高光 + 雾），顶点色的走 color（不打光 + 雾）；
 //   - BeginFrame 的天空渐变、DrawGrid 的线与颜色、文字的度量（10px 位图字库，
 //     字距 = size/10）都按 raylib 的算法实现，HUD 排版才不会歪。
@@ -470,6 +470,7 @@ public:
 
     // 降级/失败路径的计数：门禁据此断言"这张图里没有静默丢失的部分"。
     struct Diagnostics {
+        static constexpr bool hasNormalMaps = false, hasGGX = false, hasPCF = false;
         int frames = 0;
         int meshesDrawn = 0;
         int meshesSkipped = 0;      // 未知或空 mesh 的 handle

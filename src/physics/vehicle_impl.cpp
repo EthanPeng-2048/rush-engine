@@ -803,12 +803,24 @@ DriverControls::Output DriverControls::Process(const CarInput& raw, const CarFra
         }
     }
 
+    // A reversal spends only the time to centre at the release rate.
+    // Use the remainder for wind-up, even when both happen in one tick.
+    float remaining = frame.dt;
+    if (steerTarget * st_.steerAngle < 0.f && steerRange > 0.f) {
+        const float toCentre = std::fabs(st_.steerAngle) * params_.steerTauUnwind / steerRange;
+        if (remaining >= toCentre) {
+            remaining -= toCentre;
+            st_.steerAngle = 0.f;
+        } else {
+            steerTarget = 0.f;
+        }
+    }
     const float tau = std::fabs(steerTarget) < std::fabs(st_.steerAngle)
                           ? params_.steerTauUnwind
                           : std::min(params_.steerTauWindBase +
                                          params_.steerTauWindPerSpeed * frame.speed,
                                      params_.steerTauWindMax);
-    const float steerRate = steerRange / tau * frame.dt;
+    const float steerRate = steerRange / tau * remaining;
     if (st_.steerAngle < steerTarget) st_.steerAngle = std::min(st_.steerAngle + steerRate, steerTarget);
     else st_.steerAngle = std::max(st_.steerAngle - steerRate, steerTarget);
 

@@ -556,16 +556,21 @@ void Speed(IRenderer& r, const Model& m) {
     const float barY = y + ph + 12.f;
     const float scale = std::max(1.f, m.rpmScale);
     const float frac = Clampf(m.rpm / scale, 0.f, 1.f);
-    for (int i = 0; i < 26; ++i) {
-        const float t = static_cast<float>(i) / 25.f;
-        const float seg = static_cast<float>(i) / 25.f * scale;
-        Color c = Alpha(kInk, 0.10f);
-        if (t <= frac) {
-            c = kFast;
-            if (m.rpmRed > 0.f && m.rpm >= m.rpmRed) c = Color::Red();
-            else if (m.rpmAmber > 0.f && seg >= m.rpmAmber) c = kSlow;
-        }
-        r.DrawRect2D(barX + t * (barW - 4.f), barY, 4.f, 12.f, c);
+    constexpr int segments = 26;
+    const float pitch = barW / segments;
+    r.DrawRect2D(barX - 3.f, barY - 3.f, barW + 6.f, 18.f, Alpha(kPlate, 0.82f));
+    for (int i = 0; i < segments; ++i) {
+        const float end = static_cast<float>(i + 1) / segments;
+        const float left = barX + i * pitch + 1.f;
+        const float fill = Clampf(frac * segments - i, 0.f, 1.f);
+        const bool warning = m.rpmAmber > 0.f && end * scale >= m.rpmAmber;
+        const bool shift = m.rpmRed > 0.f && m.rpm >= m.rpmRed;
+        const float top = warning ? barY : barY + 2.f;
+        const float h = warning ? 12.f : 10.f;
+        r.DrawRect2D(left, top, pitch - 2.f, h, Alpha(kInk, 0.16f));
+        if (fill > 0.f)
+            r.DrawRect2D(left, top, (pitch - 2.f) * fill, h,
+                         shift ? Color::Red() : (warning ? kSlow : kFast));
     }
 }
 
