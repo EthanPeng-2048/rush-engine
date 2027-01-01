@@ -146,6 +146,8 @@ const TrackCorridor& Track::CorridorAt(int id) const {
 
 void Track::Resample(const MapData& map, float spacing) {
     corridors_.clear();
+    pitMainProgress_.clear();
+    pitProgressCorridor_ = -1;
     terrainRefs_.clear();
     wallStrips_.clear();
     markingStrips_.clear();
@@ -471,6 +473,7 @@ void Track::Resample(const MapData& map, float spacing) {
     totalLength_ = Main().length;
     // 计时线：地图给的是米（Corridor::lapLine），Resample 已经按 length 取模收下。
     lapLine_ = Main().lapLine;
+    BuildPitProgress();
     BuildTerrainIndex();
     ExpandWalls(map);
     ExpandMarkings(map);
@@ -1407,7 +1410,89 @@ Vec3 Track::PositionAt(float distance) const { return PositionAt(0, distance); }
 
 float Track::CurvatureAt(float distance) const { return CurvatureAt(0, distance); }
 
+void Track::BuildPitProgress() {
+    if (!Main().closed || totalLength_ <= 0.f) return;
+    for (int id = 1; id < CorridorCount(); ++id) {
+        const TrackCorridor& pit = CorridorAt(id);
+        if (pit.name != "pit" || pit.closed || pit.samples.size() < 2) continue;
+        const Vec3 entrance = pit.samples.front().position;
+        const Vec3 exit = pit.samples.back().position;
+        const float start = ProjectDistance(0, entrance);
+        const float end = ProjectDistance(0, exit);
+        const float span = end >= start ? end - start : totalLength_ - start + end;
+        if (span <= 0.f || span >= totalLength_ * .5f) continue;
+        if (Length(entrance - PositionAt(0, start)) > ProfileReach(0, start) ||
+            Length(exit - PositionAt(0, end)) > ProfileReach(0, end)) continue;
+
+        const auto& main = Main().samples;
+        size_t first = 0;
+        float fraction = 0.f;
+        FindSample(Main(), start, first, fraction);
+        auto forwardDistance = [&](float d) {
+            return d >= start ? d - start : totalLength_ - start + d;
+        };
+
+        std::vector<float> progress;
+        progress.reserve(pit.samples.size());
+        Vec3 lower = entrance, upper = entrance;
+        bool needsMapping = false;
+        for (const TrackSample& sample : pit.samples) {
+            const Vec3 p = sample.position;
+            const float nearest = ProjectDistance(0, p);
+            const float natural = forwardDistance(nearest);
+            // Sample rounding can put a connected mouth marginally outside the span.
+            needsMapping |= natural > span + Main().spacing &&
+                            natural < totalLength_ - Main().spacing;
+            float bestError = 1e30f;
+            float bestD = 0.f;
+            for (size_t step = 0; step < main.size(); ++step) {
+                const size_t index = (first + step) % main.size();
+                const size_t next = (index + 1) % main.size();
+                const float d0 = step == 0 ? main[index].distance - start
+                                           : forwardDistance(main[index].distance);
+                if (d0 > span) break;
+                const float d1 = forwardDistance(main[next].distance);
+                const Vec3 a = main[index].position;
+                const Vec3 segment = main[next].position - a;
+                if (d1 <= d0 || LengthSq(segment) <= 1e-8f) continue;
+                const float t = Clampf(Dot(p - a, segment) / LengthSq(segment),
+                                       std::max(0.f, -d0 / (d1 - d0)),
+                                       std::min(1.f, (span - d0) / (d1 - d0)));
+                const float error = LengthSq(p - (a + segment * t));
+                if (error < bestError) {
+                    bestError = error;
+                    bestD = Lerp(d0, d1, t);
+                }
+            }
+            progress.push_back(start + bestD);
+            const float reach = ProfileReach(id, sample.distance);
+            lower.x = std::min(lower.x, p.x - reach);
+            lower.z = std::min(lower.z, p.z - reach);
+            upper.x = std::max(upper.x, p.x + reach);
+            upper.z = std::max(upper.z, p.z + reach);
+        }
+        if (needsMapping) {
+            pitMainProgress_ = std::move(progress);
+            pitProgressCorridor_ = id;
+            pitProgressMin_ = lower;
+            pitProgressMax_ = upper;
+        }
+        return;
+    }
+}
+
 float Track::ProjectDistance(const Vec3& worldPos, float hint) const {
+    if (pitProgressCorridor_ >= 0 && worldPos.x >= pitProgressMin_.x &&
+        worldPos.x <= pitProgressMax_.x && worldPos.z >= pitProgressMin_.z &&
+        worldPos.z <= pitProgressMax_.z && CorridorIdAt(worldPos) == pitProgressCorridor_) {
+        const TrackCorridor& pit = CorridorAt(pitProgressCorridor_);
+        const float d = ProjectDistance(pitProgressCorridor_, worldPos);
+        size_t i = 0;
+        float t = 0.f;
+        FindSample(pit, d, i, t);
+        const size_t next = std::min(i + 1, pitMainProgress_.size() - 1);
+        return std::fmod(Lerp(pitMainProgress_[i], pitMainProgress_[next], t), totalLength_);
+    }
     return ProjectDistance(0, worldPos, hint);
 }
 

@@ -236,6 +236,8 @@ public:
     float CurvatureAt(float distance) const;
     // 剖面中 Road 类表面（沥青 + 标线 + 路缘 + 沥青缓冲）的总宽。
     float WidthAt(float distance) const;
+    // Race progress follows the main leg connected to the pit entrance/exit.
+    // The corridor-specific overload remains a geometric projection.
     float ProjectDistance(const Vec3& worldPos, float hint = -1.f) const;
     bool InDrsZone(float distance) const;
     Vec3 StartPosition(int gridSlot) const;
@@ -399,6 +401,11 @@ private:
     // 平台外沿之外的解析外延（相对中线的高差）。坡度向上时钳平：地面不会从
     // 路肩外侧长起来。
     float ApronDh(const TerrainRef& r, bool leftSide, float lateralAbs) const;
+
+    void BuildPitProgress();
+    int pitProgressCorridor_ = -1;
+    std::vector<float> pitMainProgress_;
+    Vec3 pitProgressMin_{}, pitProgressMax_{};
 
     std::vector<TrackCorridor> corridors_;
     std::vector<BandDef> bands_;

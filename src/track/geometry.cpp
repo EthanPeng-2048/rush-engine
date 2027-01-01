@@ -506,6 +506,29 @@ void Track::BuildGeometry(const MapData& map, IRenderResources& renderer) {
         Vec3 lastPost{};
         float lastU = 0.f;
         bool started = false;
+        const size_t stripEnd = (strip.lastSegment + 1) % n;
+        auto connected = [&](size_t joint, bool start) {
+            for (const WallStrip& adjacent : wallStrips_) {
+                if (adjacent.corridor != ci || adjacent.left != strip.left ||
+                    adjacent.height != strip.height || adjacent.thickness != strip.thickness) {
+                    continue;
+                }
+                const size_t otherJoint =
+                    start ? (adjacent.lastSegment + 1) % n : adjacent.firstSegment;
+                if (joint != otherJoint) continue;
+                const float distance = c.samples[joint].distance;
+                if (adjacent.OffsetAt(c, distance) == strip.OffsetAt(c, distance)) return true;
+            }
+            return false;
+        };
+        const bool closeStart = !connected(strip.firstSegment, true);
+        const bool closeEnd = !connected(stripEnd, false);
+        auto cap = [&](const Vec3& a, const Vec3& b, const Vec3& up, const Color& color) {
+            const Vec3 normal = Normalize(Cross(up, b - a));
+            const float halfU = strip.thickness / 8.f;  // Same 4 m concrete repeat as the sides.
+            PushQuad(barriers, a, b, a + up, b + up, normal, color,
+                     0.5f - halfU, 0.5f + halfU, 0.f, 0.99f);
+        };
         for (size_t k = strip.firstSegment; k <= strip.lastSegment && k < n; ++k) {
             size_t j = k + 1;
             if (j >= n) {
@@ -550,6 +573,12 @@ void Track::BuildGeometry(const MapData& map, IRenderResources& renderer) {
                 PushWallFace(barriers, inA, inB, strip.height, color, u0, u1);
             }
             PushWallFace(barriers, outA, outB, strip.height, color, u0, u1);
+            if (closeStart && k == strip.firstSegment) {
+                cap(strip.left ? inA : outA, strip.left ? outA : inA, top, color);
+            }
+            if (closeEnd && k == strip.lastSegment) {
+                cap(strip.left ? outB : inB, strip.left ? inB : outB, top, color);
+            }
             // 顶面：PushQuad 的约定是"a→b 沿 +right、a→c 沿 +forward"才朝上。墙的
             // 内外方向在一侧恰好是 +right、在另一侧是 -right，所以顶面必须**按横向
             // 从右到左**发（而不是"从内到外"）：否则有一侧的顶面法线朝下，被背面
