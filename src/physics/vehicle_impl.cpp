@@ -1617,15 +1617,15 @@ void Vehicle::UpdateDamageFromContact(const ContactEvent& event) {
     }
 }
 
-void Vehicle::Render(IRenderer& renderer, const Color& tint) const {
+void Vehicle::Render(IRenderer& renderer, const Color& tint, CarPresentation view) const {
     if (!world_ || chassis_ == kInvalidBody) return;
     const Transform transform = world_->GetTransform(chassis_).value_or(Transform{});
-    RenderPose(renderer, transform, state_, params_, tint);
+    RenderPose(renderer, transform, state_, params_, tint, view);
 }
 
 void Vehicle::RenderPose(IRenderer& renderer, const Transform& transform,
                          const VehicleState& state, const VehicleParams& params,
-                         const Color& tint) {
+                         const Color& tint, CarPresentation view) {
     CarDrawInput input;
     input.chassis = transform;
     // 模型的「地面平面」= 轮胎接地面，离底盘原点 = 静态悬挂长度 + 物理轮半径。
@@ -1633,9 +1633,14 @@ void Vehicle::RenderPose(IRenderer& renderer, const Transform& transform,
     input.wheelRadius = params.wheelRadius;
     input.steerRad = state.steerAngleDeg * kDegToRad;
     input.spinRad = state.wheelSpin;
+    if (view.flap < 0.f) view.Advance(state.drsActive || state.wingMode == WingMode::XMode,0.f);
+    input.view = view;
+    input.gear = state.gear;
+    input.rpm = state.rpm;
     for (size_t i = 0; i < state.wheels.size(); ++i) {
         const WheelState& wheel = state.wheels[i];
         // 腾空时把轮子挂在静态行程上，避免解算出来的 0 长度把轮子塞进车里。
+        if (wheel.grounded) input.contactNormal[i] = wheel.contactNormal;
         input.suspensionLength[i] = wheel.grounded ? wheel.suspensionLength : kStaticSuspension;
         if (wheel.grounded && (!input.shadowGrounded || wheel.contactPoint.y < input.shadowGroundY)) {
             input.shadowGroundY = wheel.contactPoint.y;

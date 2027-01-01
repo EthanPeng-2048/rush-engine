@@ -89,6 +89,10 @@ struct RaylibBackend::Impl {
     SunShadow shadow;
     CloudLayer clouds;
     bool recording = false;
+    struct Contact { Vec3 centre, side, along; float opacity; };
+    std::vector<Contact> contacts;
+    std::vector<MeshDraw> wires;
+    bool drawingWires = false;
     ::Matrix cameraVP{};
     std::unordered_map<TextureHandle, SurfaceMaps> details;
     std::vector<SurfaceUniforms> uniforms;
@@ -96,6 +100,7 @@ struct RaylibBackend::Impl {
     ::Shader colorShader{};
     // 地面烘焙材质。
     ::Shader texUnlitShader{};
+    int bakedFinish = -1, litFinish = -1;
     bool shadows = true;
     Environment env;            // 最近一次 SetEnvironment 收到的那份
     bool envSet = false;
@@ -161,6 +166,8 @@ bool RaylibBackend::Init(int width, int height, const std::string& title) {
     impl_->colorShader = SurfaceShader("#define VERTEX_ONLY\n");
     // 地面保留烘焙漫反射，只叠加法线差值和高光。
     impl_->texUnlitShader = SurfaceShader("#define BAKED\n");
+    impl_->litFinish = GetShaderLocation(impl_->litShader, "finish");
+    impl_->bakedFinish = GetShaderLocation(impl_->texUnlitShader, "finish");
     for (auto shader : {impl_->litShader, impl_->colorShader, impl_->texUnlitShader}) {
         if (!shader.id || shader.id == rlGetShaderIdDefault()) {
             std::fprintf(stderr, "render: surface shader compilation failed\n");
@@ -301,6 +308,13 @@ void RaylibBackend::BeginScene() {
     }
 }
 
+void RaylibBackend::DrawContact(const Vec3& centre, const Vec3& lateral,
+                                const Vec3& longitudinal, float opacity) {
+    const auto delta = centre - impl_->cameraDesc.position;
+    const float fade = Clampf((1600.f - LengthSq(delta)) / 700.f, 0.f, 1.f);
+    if (fade > 0.f) impl_->contacts.push_back({centre, lateral, longitudinal, opacity * fade});
+}
+
 void RaylibBackend::EndScene() {
     if (impl_->recording) {
         ::EndMode3D();
@@ -312,6 +326,42 @@ void RaylibBackend::EndScene() {
         for (const auto& d : pass.draws)
             DrawMesh(d.mesh, d.transform, d.tint, d.texture, d.baked, d.twoSided);
         pass.draws.clear();
+    }
+    // Batch all soft footprints after opaque replay. Depth-test against the
+    // car, but never let a transparent edge occlude another patch.
+    if (!impl_->contacts.empty()) {
+        rlDrawRenderBatchActive();
+        rlDisableDepthMask();
+        rlDisableBackfaceCulling();
+        rlBegin(RL_TRIANGLES);
+        for (const auto& patch : impl_->contacts) {
+            const Vec3 p = patch.centre + Normalize(Cross(patch.along, patch.side)) * 0.014f;
+            Vec3 prev = p + patch.side;
+            for (int i = 1; i <= 16; ++i) {
+                const float a = static_cast<float>(i) * (2.f * PI / 16.f);
+                const Vec3 next = p + patch.side * std::cos(a) + patch.along * std::sin(a);
+                rlColor4ub(5, 6, 8, static_cast<unsigned char>(255.f * patch.opacity));
+                rlVertex3f(p.x, p.y, p.z);
+                rlColor4ub(5, 6, 8, 0);
+                rlVertex3f(prev.x, prev.y, prev.z);
+                rlVertex3f(next.x, next.y, next.z);
+                prev = next;
+            }
+        }
+        rlEnd();
+        rlDrawRenderBatchActive();
+        rlEnableDepthMask();
+        rlEnableBackfaceCulling();
+        impl_->contacts.clear();
+    }
+    if (!impl_->wires.empty()) {
+        impl_->drawingWires = true;
+        rlDisableDepthMask();
+        for (const auto& d : impl_->wires)
+            DrawMesh(d.mesh, d.transform, d.tint, d.texture, d.baked, d.twoSided);
+        rlEnableDepthMask();
+        impl_->drawingWires = false;
+        impl_->wires.clear();
     }
     ::EndMode3D();
     if (impl_->statsEnabled) {
@@ -443,6 +493,10 @@ TextureHandle RaylibBackend::CreateTexture(const TextureData& data) {
     if (tex.width > 1 && tex.height > 1) {
         ::GenTextureMipmaps(&tex);
         ::SetTextureFilter(tex, TEXTURE_FILTER_TRILINEAR);
+#ifndef __EMSCRIPTEN__
+        if (data.finish != SurfaceFinish::Standard)
+            ::SetTextureFilter(tex, TEXTURE_FILTER_ANISOTROPIC_4X);
+#endif
     } else {
         ::SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
     }
@@ -470,6 +524,15 @@ void RaylibBackend::DestroyTexture(TextureHandle handle) {
 
 void RaylibBackend::DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
                              TextureHandle texture, bool unlit, bool twoSided) {
+    // Subpixel wire strands alias badly in a single-sample depth map.
+    // Keep the solid barriers in the sun pass, blend the mesh only once.
+    if (!impl_->drawingWires && texture != kInvalidTexture) {
+        const auto detail = impl_->details.find(texture);
+        if (detail != impl_->details.end() && detail->second.finish == SurfaceFinish::Wire) {
+            impl_->wires.push_back({handle, transform, tint, texture, unlit, twoSided});
+            return;
+        }
+    }
     if (impl_->recording) {
         impl_->shadow.draws.push_back({handle, transform, tint, texture, unlit, twoSided});
         return;
@@ -503,6 +566,9 @@ void RaylibBackend::DrawMesh(MeshHandle handle, const Transform& transform, cons
         material.shader = unlit ? impl_->texUnlitShader : impl_->litShader;
         maps[MATERIAL_MAP_ALBEDO].texture = tex->second;
         const auto& detail = impl_->details.at(texture);
+        const int finish = static_cast<int>(detail.finish);
+        SetShaderValue(material.shader, unlit ? impl_->bakedFinish : impl_->litFinish,
+                       &finish, SHADER_UNIFORM_INT);
         maps[MATERIAL_MAP_NORMAL].texture = detail.normal;
         maps[MATERIAL_MAP_METALNESS].texture = detail.arm;
     }

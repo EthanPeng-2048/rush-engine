@@ -2,11 +2,11 @@
 //
 // 三件在这里发生的事，每件都有它必须这样而不更简单的理由：
 //
-// 1. **资产是二进制文件，不是头文件**。2026 那台是 205,876 三角面 /
+// 1. **资产是二进制文件，不是头文件**。2026 那台是 209,128 三角面 /
 //    126,453 顶点；写成 C++ 数组会是一个 ~20 MB 的 TU，编译期代价比读一次文件
 //    大三个数量级。路径走 core 的 DataPath（构建时定根目录）。
 //
-// 2. CVB v2 按材质分块，保留 UV 与颜色、ARM 贴图。旧版使用顶点色和常量材质。
+// 2. CVB v3 按材质与运动分块，含 UV、颜色、ARM 和切线空间法线。旧版使用顶点色和常量材质。
 //
 // 3. **四个轮子各自绕自己的轴心转**。资产把每个轮的顶点都相对它自己的轮心存，
 //    所以这里只要把轮心放到正确的世界位置、再叠上转向与滚动旋转即可；接地面被
@@ -36,7 +36,7 @@ namespace apex {
 namespace {
 
 constexpr std::uint32_t kCvbMagic = 0x31425643u;  // 'CVB1' little endian
-constexpr std::uint32_t kCvbVersion = 2;
+constexpr std::uint32_t kCvbVersion = 3;
 constexpr int kWheelCount = 4;
 
 struct Part { MeshHandle mesh; TextureHandle texture; };
@@ -46,6 +46,9 @@ struct Asset {
     bool ok = false;
     std::vector<TextureHandle> materials;
     std::vector<Part> body;
+    // CVB3 roles 5..8 wishbones, 9..12 uprights, 13/14 aero,
+    // 15 steering, 16 helmet, 17/18 sleeves. Indexed by on-disk role.
+    std::array<std::vector<Part>, 19> rig;
     std::array<std::vector<Part>, kWheelCount> wheels;
     std::array<Vec3, kWheelCount> hub{};
     std::array<float, kWheelCount> radius{};
@@ -129,7 +132,7 @@ bool ReadWholeFile(const std::string& path, std::vector<std::uint8_t>& out) {
     return static_cast<bool>(file);
 }
 
-TextureHandle ReadMaterial(Reader& reader, IRenderer& renderer) {
+TextureHandle ReadMaterial(Reader& reader, IRenderer& renderer, bool hasNormal) {
     auto image = [&]() -> TextureData {
         std::uint32_t size = 0;
         if (!reader.U32(size) || size == 0 || size > 32u*1024*1024) return {};
@@ -139,13 +142,18 @@ TextureHandle ReadMaterial(Reader& reader, IRenderer& renderer) {
     };
     auto base = image();
     auto arm = image();
+    auto normal = hasNormal ? image() : TextureData{};
+    const bool valid = !hasNormal || (normal.pixels && normal.width==base.width &&
+                                      normal.height==base.height);
     TextureHandle result = kInvalidTexture;
-    if (base.pixels && arm.pixels && base.width == arm.width && base.height == arm.height) {
+    if (valid && base.pixels && arm.pixels && base.width == arm.width && base.height == arm.height) {
         base.arm = arm.pixels;
+        base.normalGL = normal.pixels;
         result = renderer.CreateTexture(base);
     }
     if (base.pixels) FreeTexturePixels(base.pixels);
     if (arm.pixels) FreeTexturePixels(arm.pixels);
+    if (normal.pixels) FreeTexturePixels(normal.pixels);
     return result;
 }
 
@@ -199,7 +207,7 @@ bool Load(IRenderer& renderer, Asset& asset, CarAppearance appearance) {
         std::fprintf(stderr, "render: %s 魔数不匹配（期望 CVB1）\n", path.c_str());
         return false;
     }
-    if (!reader.U32(version) || (version != 1 && version != kCvbVersion)) {
+    if (!reader.U32(version) || (version < 1 || version > kCvbVersion)) {
         std::fprintf(stderr, "render: %s 版本 %u 不认识（期望 %u）\n", path.c_str(), version,
                      kCvbVersion);
         return false;
@@ -223,11 +231,11 @@ bool Load(IRenderer& renderer, Asset& asset, CarAppearance appearance) {
         }
     }
     auto& materials = asset.materials;
-    if (version == 2) {
+    if (version >= 2) {
         std::uint32_t count = 0;
         if (!reader.U32(count) || !count || count > 128) return false;
         for (std::uint32_t i = 0; i < count; ++i) {
-            auto tex = ReadMaterial(reader, renderer);
+            auto tex = ReadMaterial(reader, renderer, version >= 3);
             if (!tex) return false;
             materials.push_back(tex);
         }
@@ -246,17 +254,17 @@ bool Load(IRenderer& renderer, Asset& asset, CarAppearance appearance) {
             std::fprintf(stderr, "render: %s 第 %u 个部件的表头被截断\n", path.c_str(), part);
             return false;
         }
-        if (role > static_cast<std::uint32_t>(kWheelCount) || !vertexCount || vertexCount > 65535 ||
+        if (role >= (version == 3 ? asset.rig.size() : kWheelCount + 1U) || !vertexCount || vertexCount > 65535 ||
             !indexCount || indexCount > 3000000 || indexCount % 3 != 0) {
             std::fprintf(stderr, "render: %s 第 %u 个部件字段非法（role=%u indices=%u）\n",
                          path.c_str(), part, role, indexCount);
             return false;
         }
         std::vector<Part>& target =
-            role == 0 ? asset.body : asset.wheels[role - 1];
+            role == 0 ? asset.body : role <= 4 ? asset.wheels[role - 1] : asset.rig[role];
         std::uint32_t material = role == 0 ? 0 : 1;
-        if ((version == 2 && !reader.U32(material)) || material >= materials.size() ||
-            !ReadPart(reader, vertexCount, indexCount, renderer, target, materials[material], version == 2)) {
+        if ((version >= 2 && !reader.U32(material)) || material >= materials.size() ||
+            !ReadPart(reader, vertexCount, indexCount, renderer, target, materials[material], version >= 2)) {
             std::fprintf(stderr, "render: %s 第 %u 个部件几何被截断\n", path.c_str(), part);
             return false;
         }
@@ -278,6 +286,7 @@ Asset& Ensure(IRenderer& renderer, CarAppearance appearance) {
             }
         };
         release(asset.body);
+        for (const auto& group : asset.rig) release(group);
         for (const auto& wheel : asset.wheels) release(wheel);
         for (const auto texture : asset.materials) renderer.DestroyTexture(texture);
         asset = Asset{};
@@ -305,6 +314,20 @@ std::optional<CarAppearance> ForcedAppearance() {
 
 }  // namespace
 
+#include "wheel_display.inc"
+
+CameraDesc MountedCamera(const Transform& chassis, CarAppearance appearance, bool cockpit) {
+    if (const auto forced = ForcedAppearance()) appearance = *forced;
+    const bool modern = appearance == CarAppearance::F1_2026;
+    CameraDesc cam;
+    cam.position = TransformPoint(chassis,cockpit ? Vec3{0,modern ? .409f : .341f,.271f}
+                                                 : Vec3{0,.895f,-.24f});
+    cam.up = TransformDirection(chassis,{0,1,0});
+    cam.target = cam.position + TransformDirection(chassis,{0,cockpit ? -.16f : -.34f,1});
+    cam.fovYDeg = cockpit ? 71.f : 67.f;
+    return cam;
+}
+
 bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance, const CarDrawInput& input,
                    const Color& tint) {
     if (const auto forced = ForcedAppearance()) appearance = *forced;
@@ -325,9 +348,54 @@ bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance, const CarDrawI
         renderer.DrawMesh(part.mesh, body, tint, part.texture, false, true);
     }
 
+    auto drawGroup = [&](int role, const Transform& pose) {
+        for (const auto& p : asset.rig[role])
+            renderer.DrawMesh(p.mesh, pose, tint, p.texture, false, true);
+    };
+    // A hinge is fixed in local car space even when the chassis rolls.
+    auto hinge = [&](Vec3 pivot, Vec3 axis, float angle) {
+        Transform pose = body;
+        pose.rotation = body.rotation * Quat::FromAxisAngle(axis,angle);
+        pose.position = TransformPoint(body,pivot) - TransformDirection(pose,pivot);
+        return pose;
+    };
+    if (!asset.rig[15].empty()) {
+        const bool modern = appearance == CarAppearance::F1_2026;
+        const Vec3 pivot = modern ? Vec3{0,.84f,-2.38f} : Vec3{0,.88f,-2.234f};
+        drawGroup(13,hinge(pivot,{1,0,0},input.view.flap*(modern ? -.78f : -.64f)));
+        drawGroup(14,hinge({0,.30f,2.36f},{1,0,0},-.35f*input.view.flap));
+        const Vec3 column{0,modern ? .687f : .612f,.596f};
+        const float angle = Clampf(-input.steerRad*8.f,-2.2f,2.2f);
+        const Transform rim = hinge(column,{0,0,1},angle);
+        drawGroup(15,rim);
+        if (!input.view.cockpit) drawGroup(16,body);
+        if (input.view.instruments) DrawWheelDisplay(renderer,rim,column,input.gear,input.rpm);
+        // Two equal links give a closed-form elbow on the perpendicular
+        // bisector. Bend down toward the footwell, keeping wrists on grips.
+        auto sleeve = [&](int role, Vec3 start, Vec3 end) {
+            const Vec3 aim = Normalize(end-start);
+            const Vec3 axis = Cross({0,0,1},aim);
+            const auto q = LengthSq(axis)<1.e-9f ? Quat::Identity() :
+                Quat::FromAxisAngle(axis,std::acos(Clampf(aim.z,-1.f,1.f)));
+            drawGroup(role,{TransformPoint(body,start),body.rotation*q});
+        };
+        for (int i=0;i<2;++i) {
+            const float x = i ? .134f : -.134f;
+            const Vec3 shoulder = column+Vec3{x,-.055f,-.375f};
+            const Vec3 wrist = column+Rotate(Quat::FromAxisAngle({0,0,1},angle),{x,0,-.043f});
+            const Vec3 chord = wrist-shoulder;
+            const Vec3 dir = Normalize(chord);
+            const Vec3 bend = Normalize(Vec3{0,-1,0}+dir*dir.y);
+            const float depth = std::sqrt(Clampf(.235f*.235f-.25f*LengthSq(chord),0.f,1.f));
+            const Vec3 elbow = shoulder+chord*.5f+bend*depth;
+            sleeve(18,shoulder,elbow);
+            sleeve(17,elbow,wrist);
+        }
+    }
     for (int i = 0; i < kWheelCount; ++i) {
         Quat rotation = input.chassis.rotation;
         if (i < 2) rotation = rotation * Quat::FromAxisAngle(Vec3{0.f, 1.f, 0.f}, input.steerRad);
+        const Quat uprightRotation = rotation;
         rotation = rotation * Quat::FromAxisAngle(Vec3{1.f, 0.f, 0.f}, input.spinRad);
 
         // 轮心离地 = 该轮自己的半径，接地面统一落在物理轮半径那条线上：
@@ -339,6 +407,25 @@ bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance, const CarDrawI
             input.chassis, Vec3{asset.hub[static_cast<std::size_t>(i)].x, hubY,
                                 asset.hub[static_cast<std::size_t>(i)].z});
         wheel.rotation = rotation;
+        const Vec3 hub = asset.hub[i];
+        drawGroup(9+i,{wheel.position-Rotate(uprightRotation,hub),uprightRotation});
+        const float travel = input.bodyDrop + hubY - hub.y;
+        const float root = i%2 ? .15f : -.15f;
+        drawGroup(5+i,hinge({root,hub.y,hub.z},{0,0,1},
+                           std::atan(travel/((i%2 ? .585f : -.585f)-root))));
+        // Use the visual hub after interpolation and the physics contact plane.
+        // Reusing the previous physics position here makes the patch trail at speed.
+        if (renderer.ShadowsEnabled() && LengthSq(input.contactNormal[i]) > 0.5f) {
+            const Vec3 normal = Normalize(input.contactNormal[i]);
+            const Vec3 side = Normalize(Cross(normal, TransformDirection(input.chassis, {0,0,1})));
+            const Vec3 along = Cross(side, normal);
+            const Vec3 ground = wheel.position - normal * asset.radius[i];
+            renderer.DrawContact(ground, side * 0.33f, along * 0.49f, 0.72f);
+            const float inward = i % 2 == 0 ? 1.f : -1.f;
+            const float behind = i < 2 ? -1.f : 1.f;
+            renderer.DrawContact(ground + side * (inward * 0.67f) + along * (behind * 0.93f),
+                                 side * 1.04f, along * 1.65f, 0.32f);
+        }
         for (const auto& part : asset.wheels[static_cast<std::size_t>(i)]) {
             renderer.DrawMesh(part.mesh, wheel, tint, part.texture, false, true);
         }

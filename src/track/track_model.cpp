@@ -374,6 +374,18 @@ void Track::Resample(const MapData& map, float spacing) {
             }
         }
 
+        // Keep discrete material changes on segment boundaries. The same
+        // sample feeds the road mesh, collision triangles and terrain apron.
+        for (auto& s : c.samples) {
+            s.outerMaterial[0] = bands_.front().material;
+            s.outerMaterial[1] = bands_.back().material;
+            for (const Zone& z : src.zones) {
+                if (z.kind != ZoneKind::RunoffLeft && z.kind != ZoneKind::RunoffRight) continue;
+                if (s.distance >= z.startFrac * total && s.distance < z.endFrac * total &&
+                    z.material >= 0 && static_cast<size_t>(z.material) < materials_.size())
+                    s.outerMaterial[z.kind == ZoneKind::RunoffLeft ? 0 : 1] = z.material;
+            }
+        }
         // ---- 6. 语义区：比例 → 弧长 ----
         for (const Zone& z : src.zones) {
             if (z.endFrac <= z.startFrac) continue;
@@ -418,6 +430,7 @@ void Track::Resample(const MapData& map, float spacing) {
                 for (int side = 0; side < 2; ++side) {
                     const int edge = side == 0 ? 0 : last;
                     const int inward = side == 0 ? 1 : last - 1;
+                    ref.outerMaterial[side] = s.outerMaterial[side];
                     ref.edgeLat[side] = cp.lateral[edge];
                     ref.edgeDh[side] = cp.dh[edge];
                     const float span = std::fabs(cp.lateral[inward] - cp.lateral[edge]);
@@ -721,7 +734,9 @@ CrossProfile Track::BandsAt(int corridorId, float distance) const {
     float t = 0.f;
     FindSample(c, distance, i, t);
     const size_t j = (i + 1 < c.samples.size()) ? i + 1 : (c.closed ? 0 : i);
-    const CrossProfile a = EvaluateProfile(c.samples[i].params, bands_);
+    CrossProfile a = EvaluateProfile(c.samples[i].params, bands_);
+    a.material[0] = c.samples[i].outerMaterial[0];
+    a.material[kBandCount - 1] = c.samples[i].outerMaterial[1];
     if (j == i || t <= 1e-6f) return a;
     const CrossProfile b = EvaluateProfile(c.samples[j].params, bands_);
     if (!a.valid || !b.valid) return {};
@@ -1317,7 +1332,8 @@ SurfacePoint Track::SurfacePointAt(const Vec3& worldPos, int corridorId) const {
     if (!bands_.empty()) {
         const bool left = !loc.ref || loc.lateral < 0.f;
         const int band = left ? 0 : kBandCount - 1;
-        const int mat = bands_[static_cast<size_t>(band)].material;
+        const int mat = loc.ref ? loc.ref->outerMaterial[left ? 0 : 1]
+                                : bands_[static_cast<size_t>(band)].material;
         if (mat >= 0 && static_cast<size_t>(mat) < materials_.size()) out.material = mat;
     }
     if (loc.ref) {

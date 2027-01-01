@@ -35,6 +35,7 @@ struct TrackSample {
     float distance = 0.f;
     ProfileParams params;   // 该弧长处的剖面参数（v4：不再引用具名断面）
     float curvature = 0.f;
+    int outerMaterial[2] = {-1, -1};
 };
 
 // 语义区，比例已换成弧长（米）。
@@ -370,6 +371,7 @@ private:
         // 的外延"全靠这三个量。坡度取最外带自身的坡度（缓冲带本来就往下走），
         // 所以地面出了平台就顺着路肩的坡继续，不是突然变水平。
         float edgeLat[2] = {0.f, 0.f};
+        int outerMaterial[2] = {-1, -1};
         float edgeDh[2] = {0.f, 0.f};
         float slope[2] = {0.f, 0.f};
         int corridor = 0;

@@ -271,12 +271,14 @@ enum class ZoneKind : int {
     Drs = 0,
     PitSpeed = 1,
     Sector = 2,
+    RunoffLeft = 3, RunoffRight = 4,
 };
 
 // 语义区：按所属走廊的弧长比例（0..1）。
 struct Zone {
     ZoneKind kind = ZoneKind::Drs;
     float startFrac = 0.f, endFrac = 0.f;
+    int material = -1; // Optional outer runoff override
 };
 
 // 走廊：主赛道 / pit lane。open 走廊（pit）不首尾相连。
@@ -366,6 +368,7 @@ struct PropProto {
     std::vector<uint8_t> colors;       // 4 RGBA per vertex
     std::vector<uint32_t> indices;
     std::vector<uint8_t> textureBytes;
+    std::vector<uint8_t> normalBytes, armBytes;
     std::vector<BoxCollider> colliders;   // 仅持久化
 };
 

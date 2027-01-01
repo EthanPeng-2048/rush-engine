@@ -230,18 +230,20 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
             rec.set("prof_u", BlobFromFloats(profU));
             rec.set("prof_p", BlobFromFloats(profP));
             if (!c.zones.empty()) {
-                std::vector<std::uint32_t> kind;
+                std::vector<std::uint32_t> kind, zoneMaterials;
                 std::vector<float> zs, ze;
                 kind.reserve(c.zones.size());
                 zs.reserve(c.zones.size());
                 ze.reserve(c.zones.size());
                 for (const Zone& z : c.zones) {
                     kind.push_back(static_cast<std::uint32_t>(z.kind));
+                    zoneMaterials.push_back(static_cast<std::uint32_t>(z.material + 1));
                     zs.push_back(z.startFrac);
                     ze.push_back(z.endFrac);
                 }
                 kvrec::KeyValueRecord zones;
                 zones.set("kind", BlobFromU32s(kind));
+                zones.set("material", BlobFromU32s(zoneMaterials));
                 zones.set("start", BlobFromFloats(zs));
                 zones.set("end", BlobFromFloats(ze));
                 rec.set("zones", zones);
@@ -324,6 +326,8 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
             if (!p.indices.empty()) rec.set("idx", BlobFromU32s(p.indices));
             if (!p.textureBytes.empty()) {
                 rec.set("tex", std::string(p.textureBytes.begin(), p.textureBytes.end()));
+                if (!p.normalBytes.empty()) rec.set("nor", std::string(p.normalBytes.begin(),p.normalBytes.end()));
+                if (!p.armBytes.empty()) rec.set("arm", std::string(p.armBytes.begin(),p.armBytes.end()));
             }
             if (!p.colliders.empty()) {
                 std::vector<float> box;
@@ -510,17 +514,37 @@ MapData LoadMapFromFile(const std::string& path) {
             }
             kvrec::KeyValueRecord zones;
             if (rec.get("zones", zones)) {
-                std::vector<std::uint32_t> kind;
+                std::vector<std::uint32_t> kind, zoneMaterials;
                 std::vector<float> zs, ze;
                 std::string zb;
+                const bool hasMaterials = zones.get("material", zb);
+                if (hasMaterials) zoneMaterials = BlobToU32s(zb);
                 if (zones.get("kind", zb)) kind = BlobToU32s(zb);
                 if (zones.get("start", zb)) zs = BlobToFloats(zb);
                 if (zones.get("end", zb)) ze = BlobToFloats(zb);
+                if (zs.empty() || kind.size() != zs.size() || ze.size() != zs.size() ||
+                    (hasMaterials && zoneMaterials.size() != zs.size())) {
+                    std::fprintf(stderr, "map: missing or inconsistent zone arrays\n");
+                    return MapData{};
+                }
                 for (size_t k = 0; k < zs.size(); ++k) {
                     Zone z;
-                    z.kind = static_cast<ZoneKind>(U32At(kind, k, 0));
+                    if (kind[k] > static_cast<std::uint32_t>(ZoneKind::RunoffRight) ||
+                        !(zs[k] >= 0 && zs[k] < ze[k] && ze[k] <= 1)) {
+                        std::fprintf(stderr, "map: invalid zone kind or range\n");
+                        return MapData{};
+                    }
+                    z.kind = static_cast<ZoneKind>(kind[k]);
+                    if (z.kind == ZoneKind::RunoffLeft || z.kind == ZoneKind::RunoffRight) {
+                        const auto id = U32At(zoneMaterials, k, 0);
+                        if (!id || id > MaterialTable(map).size()) {
+                            std::fprintf(stderr, "map: invalid runoff material index\n");
+                            return MapData{};
+                        }
+                        z.material = static_cast<int>(id) - 1;
+                    }
                     z.startFrac = zs[k];
-                    z.endFrac = k < ze.size() ? ze[k] : zs[k];
+                    z.endFrac = ze[k];
                     c.zones.push_back(z);
                 }
             }
@@ -603,6 +627,8 @@ MapData LoadMapFromFile(const std::string& path) {
             if (rec.get("col", blob)) p.colors.assign(blob.begin(), blob.end());
             if (rec.get("idx", blob)) p.indices = BlobToU32s(blob);
             if (rec.get("tex", blob)) p.textureBytes.assign(blob.begin(), blob.end());
+            if (rec.get("nor", blob)) p.normalBytes.assign(blob.begin(),blob.end());
+            if (rec.get("arm", blob)) p.armBytes.assign(blob.begin(),blob.end());
             if (rec.get("box", blob)) {
                 const std::vector<float> box = BlobToFloats(blob);
                 for (size_t k = 0; k + 5 < box.size(); k += 6) {

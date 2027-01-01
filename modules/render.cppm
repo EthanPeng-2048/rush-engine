@@ -65,6 +65,8 @@ constexpr MeshHandle kInvalidMesh = 0;
 // backend copies the data immediately, so the caller may free `pixels` after
 // the call returns. Rows are top to bottom (origin = top-left), matching the
 // UV convention (v=0 at the top of the texture).
+enum class SurfaceFinish : int { Standard, Turf, Pavement, Kerb, Wire };
+
 struct TextureData {
     int width = 0;
     int height = 0;
@@ -72,6 +74,7 @@ struct TextureData {
     // Optional linear RGBA8 maps matching the albedo dimensions and lifetime.
     const uint8_t* normalGL = nullptr;
     const uint8_t* arm = nullptr; // RGB = ambient occlusion, roughness, metallic
+    SurfaceFinish finish = SurfaceFinish::Standard;
 };
 
 // Decode a compressed image payload (PNG/JPG) into RGBA8 pixels (stb_image).
@@ -259,6 +262,8 @@ public:
     virtual void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
                           TextureHandle texture = kInvalidTexture, bool unlit = false,
                           bool twoSided = false) = 0;
+    // Soft contact occlusion on a tangent plane, axes include radii in metres.
+    virtual void DrawContact(const Vec3&, const Vec3&, const Vec3&, float) {}
     // Fallback footprint. Ignored while the directional depth pass is active.
     virtual void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
                                 const Color& tint) = 0;
@@ -393,6 +398,8 @@ public:
     void DrawMesh(MeshHandle handle, const Transform& transform, const Color& tint,
                   TextureHandle texture = kInvalidTexture, bool unlit = false,
                   bool twoSided = false) override;
+    void DrawContact(const Vec3& centre, const Vec3& lateral, const Vec3& longitudinal,
+                     float opacity) override;
     void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
                         const Color& tint) override;
     TextureHandle CreateTexture(const TextureData& data) override;
@@ -506,6 +513,19 @@ enum class CarAppearance : std::uint8_t {
     F1_2026 = 1,   // 2026 概念外观
 };
 
+// Render-thread state only. A negative flap uses the simulation switch directly.
+struct CarPresentation {
+    float flap = -1.f;
+    bool cockpit = false;
+    bool instruments = false;
+    void Advance(bool open, float seconds) {
+        const float target = open ? 1.f : 0.f;
+        const float step = Clampf(seconds,0.f,.16f)/.16f;
+        flap = flap < 0.f ? target : flap+Clampf(target-flap,-step,step);
+    }
+};
+CameraDesc MountedCamera(const Transform& chassis, CarAppearance appearance, bool cockpit);
+
 // 一帧的车辆绘制输入。只带数值，不带 VehicleState —— 渲染层不认识物理层的
 // 类型（分层：render 不 import physics）。
 struct CarDrawInput {
@@ -517,8 +537,12 @@ struct CarDrawInput {
     float wheelRadius = 0.33f;
     float steerRad = 0.f;
     float spinRad = 0.f;
+    CarPresentation view;
+    float rpm = 0.f;
+    int gear = 0;
     // 四个轮的实际悬挂长度 [m]，索引 0=前左 1=前右 2=后左 3=后右。
     std::array<float, 4> suspensionLength{};
+    std::array<Vec3, 4> contactNormal{}; // Zero when airborne.
     // 贴地阴影（质量选项）：grounded 为 false 时不画。
     bool shadowGrounded = false;
     float shadowGroundY = 0.f;

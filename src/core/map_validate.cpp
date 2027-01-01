@@ -203,6 +203,11 @@ bool ValidateMap(const MapData& map, std::string& why) {
             }
         }
         for (const Zone& z : c.zones) {
+            if ((z.kind == ZoneKind::RunoffLeft || z.kind == ZoneKind::RunoffRight) &&
+                (z.material < 0 || static_cast<size_t>(z.material) >= mats.size())) {
+                why = tag + ": invalid runoff material";
+                return false;
+            }
             if (z.startFrac < 0.f || z.endFrac > 1.f || z.endFrac <= z.startFrac) {
                 why = tag + ": 语义区比例越界或倒置";
                 return false;
