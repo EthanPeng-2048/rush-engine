@@ -336,17 +336,14 @@ void Minimap(IRenderer& r, const Model& m) {
     // 对手小色点（按名次取色），我在最上层：白点 + 红圈。
     for (const Rival& v : m.rivals) {
         if (v.isPlayer) continue;
-        const std::size_t idx = static_cast<std::size_t>(
-            Clampf(v.arcFrac, 0.f, 1.f) * static_cast<float>(n)) % n;
-        const Vec3& p = m.outline[idx];
+        const Vec3& p = v.worldPosition;
         Dot2D(r, ox + p.x * scale, oz + p.z * scale, 4.f,
                  kRivalDot[static_cast<std::size_t>(std::max(0, v.position - 1)) % 4],
                  Alpha(kPlate, 0.9f));
     }
-    {
-        const std::size_t idx = static_cast<std::size_t>(
-            Clampf(m.playerArcFrac, 0.f, 1.f) * static_cast<float>(n)) % n;
-        const Vec3& p = m.outline[idx];
+    for (const Rival& v : m.rivals) {
+        if (!v.isPlayer) continue;
+        const Vec3& p = v.worldPosition;
         Dot2D(r, ox + p.x * scale, oz + p.z * scale, 6.f, kInk, kAccent);
     }
 }

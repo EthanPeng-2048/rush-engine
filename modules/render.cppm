@@ -75,6 +75,17 @@ struct TextureData {
     const uint8_t* normalGL = nullptr;
     const uint8_t* arm = nullptr; // RGB = ambient occlusion, roughness, metallic
     SurfaceFinish finish = SurfaceFinish::Standard;
+    int mipLevels = 1;  // packed RGBA8 levels, shared count for each present map
+};
+
+// Scratch storage for a single background upload. Returned pointers live
+// until the next Prepare or destruction. Non-power-of-two images retain
+// backend mip generation to preserve edge filtering.
+class TexturePyramid {
+public:
+    TextureData Prepare(TextureData source);
+private:
+    std::array<std::vector<uint8_t>, 3> maps_;
 };
 
 // Decode a compressed image payload (PNG/JPG) into RGBA8 pixels (stb_image).
@@ -226,7 +237,24 @@ inline SunGlowPlan PlanSunGlow(const CameraDesc& camera, const Environment& env,
 // Unified render interface. The game layer only talks to this, so the
 // backend (raylib today, something else later) is replaceable.
 // Input lives in rush.engine.input — this interface is render-only.
-class IRenderer {
+// Asset builders only need this subset. A loader can marshal these calls
+// onto the graphics thread without exposing any frame/draw operations.
+class IRenderResources {
+public:
+    virtual ~IRenderResources() = default;
+    // 天光（V4-P4）：天空渐变、雾、方向光与环环境色都从这一份 Environment 来。
+    // 后端各自决定怎么用（raylib 画渐变 + 着色器加雾；headless 只记下来给门禁读），
+    // 但数据只有一个真源——地图作者写的 environment.csv。
+    virtual void SetEnvironment(const Environment& environment) = 0;
+    virtual MeshHandle CreateMesh(const MeshData& data) = 0;
+    virtual void DestroyMesh(MeshHandle handle) = 0;
+    // Upload CPU RGBA8 pixels as a GPU texture; the backend copies the data.
+    // Returns kInvalidTexture on failure.
+    virtual TextureHandle CreateTexture(const TextureData& data) = 0;
+    virtual void DestroyTexture(TextureHandle handle) = 0;
+};
+
+class IRenderer : public IRenderResources {
 public:
     virtual ~IRenderer() = default;
 
@@ -237,23 +265,23 @@ public:
     // Frame lifecycle: BeginFrame/Clear -> BeginScene/EndScene (3D) ->
     // 2D overlay calls -> EndFrame.
     virtual void BeginFrame() = 0;
+    virtual void BeginUiFrame() { BeginFrame(); }
+    // Called while the scene is parked. Prepare on main, bind/unbind on
+    // the single asset worker. Only texture creation may use this context.
+    virtual bool PrepareTextureContext() { return false; }
+    virtual bool BindTextureContext() { return false; }
+    virtual void ReleaseTextureContext() {}
     virtual void BeginScene() = 0;
     virtual void EndScene() = 0;
     virtual void EndFrame() = 0;
 
     virtual void SetCamera(const CameraDesc& camera) = 0;
-    // 天光（V4-P4）：天空渐变、雾、方向光与环环境色都从这一份 Environment 来。
-    // 后端各自决定怎么用（raylib 画渐变 + 着色器加雾；headless 只记下来给门禁读），
-    // 但数据只有一个真源——地图作者写的 environment.csv。
-    virtual void SetEnvironment(const Environment& environment) = 0;
     virtual int ScreenWidth() const = 0;
     virtual int ScreenHeight() const = 0;
 
     virtual void ApplyVideo(const VideoConfig& video) = 0;
     virtual bool ShadowsEnabled() const = 0;
 
-    virtual MeshHandle CreateMesh(const MeshData& data) = 0;
-    virtual void DestroyMesh(MeshHandle handle) = 0;
     // Draw a mesh. When `texture` is set, the mesh's albedo is sampled from it
     // and a lit material is applied (diffuse + specular); when it is
     // kInvalidTexture the mesh falls back to the unlit vertex-color path.
@@ -267,11 +295,6 @@ public:
     // Fallback footprint. Ignored while the directional depth pass is active.
     virtual void DrawMeshShadow(MeshHandle handle, const Transform& transform, float groundY,
                                 const Color& tint) = 0;
-
-    // Upload CPU RGBA8 pixels as a GPU texture; the backend copies the data.
-    // Returns kInvalidTexture on failure.
-    virtual TextureHandle CreateTexture(const TextureData& data) = 0;
-    virtual void DestroyTexture(TextureHandle handle) = 0;
 
     // Immediate primitives for debugging, HUD and low-poly bodies.
     virtual void DrawBox(const Vec3& halfExtents, const Transform& transform, const Color& color) = 0;
@@ -384,6 +407,10 @@ public:
     void Shutdown() override;
     bool ShouldClose() const override;
     void BeginFrame() override;
+    void BeginUiFrame() override;
+    bool PrepareTextureContext() override;
+    bool BindTextureContext() override;
+    void ReleaseTextureContext() override;
     void BeginScene() override;
     void EndScene() override;
     void EndFrame() override;
@@ -553,6 +580,8 @@ struct CarDrawInput {
 bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance,
                    const CarDrawInput& input, const Color& tint);
 
+// Serialize with DrawCarVisual: invoke only while the scene is parked.
+void PrepareCarVisual(IRenderResources& resources, CarAppearance appearance);
 // 资产是否已成功载入（门禁/自检用；不会触发加载）。
 bool CarVisualLoaded(CarAppearance appearance);
 // 资产自报的渲染尺寸 [m]：length(Z) / width(X) / height(Y)。未载入时为 0。

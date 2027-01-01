@@ -73,7 +73,14 @@ struct RawFrame {
 // migration stay mechanical. Lives in the input module as the "resolved
 // action state" — it is NOT polled from devices; it is reconstructed from
 // the event stream each frame.
+struct PointerState {
+    float x = 0.f, y = 0.f, wheel = 0.f;
+    bool left = false, right = false;
+    bool moved = false, pressed = false, back = false;
+};
+
 struct InputState {
+    PointerState pointer;
     float throttle = 0.f;      // 0..1
     float brake = 0.f;         // 0..1
     float steer = 0.f;         // -1..1, positive = steer right
@@ -153,6 +160,8 @@ class IInputSource {
 public:
     virtual ~IInputSource() = default;
     virtual void Poll(RawFrame& out) = 0;
+    // Window edges and wheel deltas belong to the render frame.
+    virtual PointerState Pointer() { return {}; }
 };
 
 // Headless / scripted source for tests and drive-test. Assign `scripted` to
@@ -160,6 +169,10 @@ public:
 class NullInputSource final : public IInputSource {
 public:
     RawFrame scripted;
+    PointerState Pointer() override {
+        return {scripted.mouseX, scripted.mouseY, scripted.mouseWheel,
+                scripted.mouseButtons[0], scripted.mouseButtons[1]};
+    }
     void Poll(RawFrame& out) override { out = scripted; }
 };
 
@@ -168,6 +181,7 @@ public:
 class RaylibInputSource final : public IInputSource {
 public:
     void Poll(RawFrame& out) override;
+    PointerState Pointer() override;
 };
 
 // --- Registry + System -------------------------------------------------------
@@ -236,6 +250,7 @@ private:
     void RunRecognizers(const RawFrame& frame, double tSec);
 
     IInputSource& source_;
+    PointerState previousPointer_;
     InputRegistry registry_;
 
     struct RecState {

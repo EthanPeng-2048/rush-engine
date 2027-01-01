@@ -132,7 +132,7 @@ bool ReadWholeFile(const std::string& path, std::vector<std::uint8_t>& out) {
     return static_cast<bool>(file);
 }
 
-TextureHandle ReadMaterial(Reader& reader, IRenderer& renderer, bool hasNormal) {
+TextureHandle ReadMaterial(Reader& reader, IRenderResources& renderer, bool hasNormal) {
     auto image = [&]() -> TextureData {
         std::uint32_t size = 0;
         if (!reader.U32(size) || size == 0 || size > 32u*1024*1024) return {};
@@ -160,7 +160,7 @@ TextureHandle ReadMaterial(Reader& reader, IRenderer& renderer, bool hasNormal) 
 // 一个 slab → 一个 GPU mesh。索引在烘的时候已经保证 ≤ 65535 个顶点（后端只有
 // unsigned short 索引，超了会静默回卷）。
 bool ReadPart(Reader& reader, std::uint32_t vertexCount, std::uint32_t indexCount,
-              IRenderer& renderer, std::vector<Part>& out, TextureHandle texture, bool hasUV) {
+              IRenderResources& renderer, std::vector<Part>& out, TextureHandle texture, bool hasUV) {
     MeshData data;
     data.positions.resize(vertexCount);
     data.normals.resize(vertexCount);
@@ -191,7 +191,7 @@ bool ReadPart(Reader& reader, std::uint32_t vertexCount, std::uint32_t indexCoun
     return out.back().mesh != kInvalidMesh;
 }
 
-bool Load(IRenderer& renderer, Asset& asset, CarAppearance appearance) {
+bool Load(IRenderResources& renderer, Asset& asset, CarAppearance appearance) {
     asset.attempted = true;
     const std::string path = DataPath(FileName(appearance));
     std::vector<std::uint8_t> bytes;
@@ -277,7 +277,7 @@ bool Load(IRenderer& renderer, Asset& asset, CarAppearance appearance) {
     return true;
 }
 
-Asset& Ensure(IRenderer& renderer, CarAppearance appearance) {
+Asset& Ensure(IRenderResources& renderer, CarAppearance appearance) {
     Asset& asset = StateFor(appearance);
     if (!asset.attempted && !Load(renderer, asset, appearance)) {
         auto release = [&](const auto& parts) {
@@ -326,6 +326,10 @@ CameraDesc MountedCamera(const Transform& chassis, CarAppearance appearance, boo
     cam.target = cam.position + TransformDirection(chassis,{0,cockpit ? -.16f : -.34f,1});
     cam.fovYDeg = cockpit ? 71.f : 67.f;
     return cam;
+}
+
+void PrepareCarVisual(IRenderResources& resources, CarAppearance appearance) {
+    Ensure(resources, ForcedAppearance().value_or(appearance));
 }
 
 bool DrawCarVisual(IRenderer& renderer, CarAppearance appearance, const CarDrawInput& input,

@@ -82,19 +82,19 @@ int ToRaylibKey(KeyCode k) {
 
 }  // namespace
 
+PointerState RaylibInputSource::Pointer() {
+    const auto pos = ::GetMousePosition();
+    if (!::IsWindowFocused()) return {};
+    return {pos.x, pos.y, ::GetMouseWheelMove(), ::IsMouseButtonDown(MOUSE_BUTTON_LEFT),
+            ::IsMouseButtonDown(MOUSE_BUTTON_RIGHT)};
+}
+
 void RaylibInputSource::Poll(RawFrame& out) {
     std::memset(out.keys, 0, sizeof(out.keys));
     for (int k = 1; k < static_cast<int>(KeyCode::Count); ++k) {
         const int rk = ToRaylibKey(static_cast<KeyCode>(k));
         if (rk != 0 && ::IsKeyDown(rk)) out.keys[k] = true;
     }
-    out.mouseX = static_cast<float>(::GetMouseX());
-    out.mouseY = static_cast<float>(::GetMouseY());
-    out.mouseWheel = ::GetMouseWheelMove();
-    out.mouseButtons[0] = ::IsMouseButtonDown(MOUSE_BUTTON_LEFT);
-    out.mouseButtons[1] = ::IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
-    out.mouseButtons[2] = ::IsMouseButtonDown(MOUSE_BUTTON_MIDDLE);
-
     // Text channel: raylib queues codepoints for the current frame. Drain the
     // queue so a burst smaller than the buffer is never half-consumed.
     out.textCount = 0;

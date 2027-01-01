@@ -1,6 +1,6 @@
 // A four-metre catch fence bay. Alpha stores coverage, including in the mip
 // chain, so the grille gradually disappears before the posts do.
-TextureHandle FenceTexture(IRenderer& renderer) {
+TextureHandle FenceTexture(IRenderResources& renderer) {
     constexpr int w = 512, h = 384;
     std::vector<uint8_t> rgba(w * h * 4), arm(w*h*4,255), normal(w*h*4,255);
     for (int y = 0; y < h; ++y) {
@@ -27,7 +27,7 @@ TextureHandle FenceTexture(IRenderer& renderer) {
 
 // Three strapped columns under a coloured retaining belt. The panel replaces
 // the concrete face, leaving the wall collision line and its offset intact.
-TextureHandle TyreTexture(IRenderer& renderer) {
+TextureHandle TyreTexture(IRenderResources& renderer) {
     constexpr int w = 384, h = 192;
     std::vector<uint8_t> rgba(w*h*4, 255), arm(w*h*4,255), normal(w*h*4, 255);
     for (int y = 0; y < h; ++y) {

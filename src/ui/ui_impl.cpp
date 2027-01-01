@@ -88,7 +88,68 @@ void UiController::ResetFocus(UiScreen& screen) {
     }
 }
 
-UiAction UiController::Update(UiScreen& screen, const InputState& in) {
+struct PanelLayout { float x, column, content; };
+
+static PanelLayout MeasurePanel(const UiScreen& screen, IRenderer& renderer) {
+    const float w = static_cast<float>(renderer.ScreenWidth());
+    // Screens that own their backdrop (LAN) keep their explicit positions.
+    // Measure a single panel and fit both columns inside the safe area.
+    float x = screen.x;
+    float column = screen.valueColumnX;
+    float content = renderer.MeasureText2D(screen.title, screen.titleSize).x;
+    float labelWidth = 0.f, valueWidth = 0.f;
+    for (const auto& row : screen.widgets) {
+        labelWidth = std::max(labelWidth, renderer.MeasureText2D("> " + row.label, row.size).x);
+        if (row.kind == UiKind::Value)
+            valueWidth = std::max(valueWidth, renderer.MeasureText2D(row.value, row.size).x);
+    }
+    if (screen.dimBackground) {
+        const float margin = std::min(32.f, w * .04f);
+        if (valueWidth > 0.f) {
+            column = std::max(labelWidth + 16.f, column - valueWidth);
+            content = std::max(content, column + valueWidth);
+        }
+        content = std::max(content, labelWidth);
+        x = std::max(margin, (w - content) * .5f);
+    }
+    return {x, column, content};
+}
+
+static void PointerInput(UiScreen& screen, InputState& in, IRenderer& renderer) {
+    const auto& p = in.pointer;
+    in.menuBack |= p.back;
+    if (!p.moved && !p.pressed && !p.wheel) return;
+    const auto panel = MeasurePanel(screen, renderer);
+    const float dx = p.x - panel.x;
+    float y = screen.rowStartY;
+    for (int i = 0; i < static_cast<int>(screen.widgets.size()); ++i, y += screen.rowHeight) {
+        auto& row = screen.widgets[i];
+        if (!row.enabled || !IsFocusable(row.kind)) continue;
+        const float dy = p.y - y;
+        const float pad = std::max(0.f, (screen.rowHeight - row.size) * .35f);
+        if (row.kind == UiKind::Digits && dy >= row.size + 8 && dy < row.size + 68 &&
+            dx >= 0 && dx < 64 * row.digits) {
+            row.subCursor = static_cast<int>(dx / 64);
+            in.menuUp |= p.pressed || p.wheel > 0;
+            in.menuDown |= p.wheel < 0;
+        } else {
+            const float height = row.kind == UiKind::TextField ? row.size + 52.f : row.size + pad;
+            if (dy < -pad || dy >= height || dx < -8 || dx > panel.content + 12) continue;
+            if (row.kind == UiKind::Value) {
+                in.menuLeft |= p.wheel < 0 || (p.pressed && dx < panel.content * .5f);
+                in.menuRight |= p.wheel > 0 || (p.pressed && dx >= panel.content * .5f);
+            } else {
+                in.menuSelect |= p.pressed;
+            }
+        }
+        screen.cursor = i;
+        return;
+    }
+}
+
+UiAction UiController::Update(UiScreen& screen, const InputState& input, IRenderer* renderer) {
+    InputState in = input;
+    if (renderer) PointerInput(screen, in, *renderer);
     UiAction action;
     if (screen.widgets.empty()) return action;
 
@@ -182,25 +243,9 @@ UiAction UiController::Update(UiScreen& screen, const InputState& in) {
 void UiController::Draw(const UiScreen& screen, IRenderer& renderer) const {
     const float w = static_cast<float>(renderer.ScreenWidth());
     const float h = static_cast<float>(renderer.ScreenHeight());
-    // Screens that own their backdrop (LAN) keep their explicit positions.
-    // Measure a single panel and fit both columns inside the safe area.
-    float x = screen.x;
-    float column = screen.valueColumnX;
-    float content = renderer.MeasureText2D(screen.title, screen.titleSize).x;
-    float labelWidth = 0.f, valueWidth = 0.f;
-    for (const auto& row : screen.widgets) {
-        labelWidth = std::max(labelWidth, renderer.MeasureText2D("> " + row.label, row.size).x);
-        if (row.kind == UiKind::Value)
-            valueWidth = std::max(valueWidth, renderer.MeasureText2D(row.value, row.size).x);
-    }
+    const auto [x, column, content] = MeasurePanel(screen, renderer);
     if (screen.dimBackground) {
         const float margin = std::min(32.f, w * .04f);
-        if (valueWidth > 0.f) {
-            column = std::max(labelWidth + 16.f, column - valueWidth);
-            content = std::max(content, column + valueWidth);
-        }
-        content = std::max(content, labelWidth);
-        x = std::max(margin, (w - content) * .5f);
         const float top = std::max(0.f, screen.y - 20.f);
         const float bottom = screen.rowStartY + screen.rowHeight * screen.widgets.size() + 12.f;
         renderer.DrawRect2D(0.f, 0.f, w, h, {0.02f, 0.04f, 0.09f, 0.40f});
