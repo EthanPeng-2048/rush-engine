@@ -42,13 +42,14 @@ Color MaterialColor(const Material& m, float arcLength) {
 struct SurfaceMap {
     const char* materialId;
     const char* file;
+    SurfaceFinish finish;
     float tileMeters;   // 一张贴图铺多少米（UV 按米算，跨格子才连续）
 };
 constexpr SurfaceMap kSurfaceMaps[] = {
-    {"asphalt", "assets/import/textures/asphalt_pit_lane_diff_1k.jpg", 6.f},
-    {"kerb", "assets/import/textures/anti_slip_concrete_diff_1k.jpg", 2.5f},
-    {"gravel", "assets/import/textures/gravel_floor_02_diff_1k.jpg", 2.f},
-    {"grass", "assets/import/textures/leafy_grass_diff_1k.jpg", 6.f},
+    {"asphalt", "assets/import/textures/asphalt_pit_lane_diff_1k.jpg", SurfaceFinish::Pavement, 4.3f},
+    {"kerb", "assets/import/textures/anti_slip_concrete_diff_1k.jpg", SurfaceFinish::Kerb, 2.5f},
+    {"gravel", "assets/import/textures/gravel_floor_02_diff_1k.jpg", SurfaceFinish::Standard, 2.7f},
+    {"grass", "assets/import/textures/leafy_grass_diff_1k.jpg", SurfaceFinish::Turf, 5.4f},
 };
 constexpr size_t kSurfaceMapCount = sizeof(kSurfaceMaps) / sizeof(kSurfaceMaps[0]);
 
@@ -114,6 +115,7 @@ SurfaceTexture LoadSurfaceTexture(IRenderer& renderer, const SurfaceMap& spec) {
         return {};
     };
     auto material = decoded;
+    material.finish = spec.finish;
     material.normalGL = companion("_nor_gl_1k.jpg").pixels;
     material.arm = companion("_arm_1k.jpg").pixels;
     // Painted kerbs retain the authored stripe colours. Only the relief
@@ -121,6 +123,10 @@ SurfaceTexture LoadSurfaceTexture(IRenderer& renderer, const SurfaceMap& spec) {
     std::vector<uint8_t> paint;
     if (std::strcmp(spec.materialId, "kerb") == 0) {
         paint.assign(count * 4, 255);
+        for (size_t i = 0; i < count; ++i) {
+            const auto value = static_cast<uint8_t>(189 + decoded.pixels[4*i+1]/4);
+            for (size_t c=0; c<3; ++c) paint[4*i+c] = value;
+        }
         material.pixels = paint.data();
         for (auto& channel : out.invMean) channel = 1.f;
     } else if (std::strcmp(spec.materialId, "gravel") != 0) {
@@ -219,6 +225,8 @@ void PushQuadColors(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Ve
     PushQuadNColors(chunker, a, b, c, d, n, colors, u0, u1, v0, v1);
 }
 
+#include "barrier_finish.inc"
+
 // A four-metre precast panel with tie holes, joints and road grime.
 // Same vertex budget and batching as a plain vertical wall.
 TextureHandle PanelTexture(IRenderer& renderer) {
@@ -239,6 +247,24 @@ TextureHandle PanelTexture(IRenderer& renderer) {
     data.width = w;
     data.height = h;
     data.pixels = pixels.data();
+    // Formwork recesses are deeper than the aggregate. Repeat across joints.
+    std::vector<uint8_t> normal(w*h*4,255), arm(w*h*4,255);
+    auto relief = [&](int x, int y) {
+        int luma = pixels[4*((y+h)%h*w+(x+w)%w)];
+        return luma==105 ? -.62f : luma==250 ? .12f : .007f*(luma-223);
+    };
+    for (int y=0; y<h; ++y) for (int x=0; x<w; ++x) {
+        const int i = 4*(y*w+x);
+        Vec3 n = Normalize({relief(x-1,y)-relief(x+1,y),relief(x,y-1)-relief(x,y+1),2.f});
+        normal[i] = static_cast<uint8_t>(128+127*n.x);
+        normal[i+1] = static_cast<uint8_t>(128+127*n.y);
+        normal[i+2] = static_cast<uint8_t>(128+127*n.z);
+        arm[i] = pixels[i]==105 ? 174 : 255;
+        arm[i+1] = static_cast<uint8_t>(187+pixels[i]%22);
+        arm[i+2] = 0;
+    }
+    data.normalGL = normal.data();
+    data.arm = arm.data();
     return renderer.CreateTexture(data);
 }
 
@@ -279,32 +305,53 @@ Vec3 OnSample(const TrackSample& s, float lateral, float dh) {
 // 挂贴图的条带（沥青/草地）走 unlit 通路，顶点色就是"反照率 ÷ 贴图均值"，**不烘光**
 // （理由见 LightBake 的说明）。不挂贴图的（护栏/标线）走顶点色着色器，颜色是
 // 数据里的原值——竖直面不能吃方向光。
+// Cut paint on the original two collision triangles, retaining the B-C
+// diagonal. Re-triangulating the shortened quad changes banked surfaces.
+void PushPaintSlice(MeshChunker& mesh, const Vec3* points, const Vec3* normals,
+                    float u0, float u1, float v0, float v1, const Color& color,
+                    float t0, float t1, bool transverse) {
+    if (t0 >= t1) return;
+    if (t0 == 0.f && t1 == 1.f) {
+        PushQuadN(mesh, points[0], points[1], points[2], points[3], normals, color, u0,u1,v0,v1);
+        return;
+    }
+    mesh.Reserve(6);
+    auto vertex = [&](int i, int j, float t) {
+        const auto lerp = [&](float a, float b) { return Lerp(a,b,t); };
+        const Vec3 pos = points[i] + (points[j]-points[i])*t;
+        const Vec3 n = Normalize(normals[i]+(normals[j]-normals[i])*t);
+        return mesh.Push(pos,n,lerp(i%2 ? u1:u0,j%2 ? u1:u0),
+                         lerp(i>=2 ? v1:v0,j>=2 ? v1:v0),color);
+    };
+    auto triangle = [&](uint32_t a, uint32_t b, uint32_t c) {
+        if (transverse) mesh.PushTriangle(a,c,b);
+        else mesh.PushTriangle(a,b,c);
+    };
+    const int b = transverse ? 2 : 1, c = 3-b;
+    const auto left0 = vertex(0,c,t0), left1 = vertex(0,c,t1);
+    const auto right0 = vertex(b,3,t0), right1 = vertex(b,3,t1);
+    const auto mid0 = t0 == 0.f ? right0 : vertex(b,c,t0);
+    const auto mid1 = t1 == 1.f ? left1 : vertex(b,c,t1);
+    if (t1 < 1.f) triangle(left0,left1,mid1);
+    triangle(left0,mid1,mid0);
+    triangle(mid0,mid1,right1);
+    if (t0 > 0.f) triangle(mid0,right1,right0);
+}
+
 void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec3& c,
                    const Vec3& d, const Vec3* n, const Material& mat, float d0, float d1,
                    float u0, float u1, const SurfaceTexture* surface) {
     const float period = mat.altPeriod;
     const float span = d1 - d0;
     const float invTile = surface != nullptr ? 1.f / std::max(surface->tile, 1e-3f) : 1.f;
-    // 法线沿 u 线性插值（a→c 是一条边，b→d 是另一条）。四角法线相同时原样返回，
-    // 所以只是把"一格一个法线"换成"四角各一个"，输出逐位不变。
-    auto normAt = [&](int side, float t) {
-        const Vec3 from = n[side];
-        const Vec3 to = n[side + 2];
-        if (LengthSq(to - from) < 1e-12f) return from;
-        const Vec3 v = from + (to - from) * t;
-        return LengthSq(v) > 1e-12f ? Normalize(v) : from;
-    };
-    auto emit = [&](float t0, float t1, float arcMid, float v0, float v1) {
-        const Vec3 quad[4] = {a + (c - a) * t0, b + (d - b) * t0, a + (c - a) * t1,
-                              b + (d - b) * t1};
-        const Vec3 nq[4] = {normAt(0, t0), normAt(1, t0), normAt(0, t1), normAt(1, t1)};
-        const Color color = surface != nullptr ? TextureTint(MaterialColor(mat, arcMid), *surface)
-                                               : MaterialColor(mat, arcMid);
-        PushQuadN(chunker, quad[0], quad[1], quad[2], quad[3], nq, color, u0 * invTile,
-                  u1 * invTile, v0 * invTile, v1 * invTile);
+    const Vec3 points[] = {a,b,c,d};
+    auto emit = [&](float t0, float t1, float arcMid) {
+        const Color color = surface ? TextureTint(MaterialColor(mat,arcMid),*surface)
+                                    : MaterialColor(mat,arcMid);
+        PushPaintSlice(chunker,points,n,u0*invTile,u1*invTile,d0*invTile,d1*invTile,color,t0,t1,false);
     };
     if (!(period > 1e-3f) || std::fabs(span) < 1e-4f) {
-        emit(0.f, 1.f, 0.5f * (d0 + d1), d0, d1);
+        emit(0.f, 1.f, 0.5f * (d0 + d1));
         return;
     }
     // 切点 = 每个周期边界（最多 64 刀，防止坏材质把顶点数炸掉）。
@@ -314,11 +361,11 @@ void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec
         const bool done = (span > 0.f) ? (cut >= d1 - 1e-4f) : (cut <= d1 + 1e-4f);
         if (done) break;
         const float next = cut;
-        emit((prev - d0) / span, (next - d0) / span, 0.5f * (prev + next), prev, next);
+        emit((prev - d0) / span, (next - d0) / span, 0.5f * (prev + next));
         prev = next;
         cut += (span > 0.f) ? period : -period;
     }
-    emit((prev - d0) / span, 1.f, 0.5f * (prev + d1), prev, d1);
+    emit((prev - d0) / span, 1.f, 0.5f * (prev + d1));
 }
 
 }  // namespace
@@ -363,6 +410,7 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         if (surfaces[i].handle != kInvalidTexture) textures_.push_back(surfaces[i].handle);
     }
     const auto surfaceById = [&](const char* id) -> const SurfaceTexture* {
+        if (std::strcmp(id, "asphalt_runoff") == 0) id = "asphalt";
         for (size_t i = 0; i < kSurfaceMapCount; ++i) {
             if (surfaces[i].handle != kInvalidTexture &&
                 std::strcmp(kSurfaceMaps[i].materialId, id) == 0) {
@@ -378,7 +426,8 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     // 顶点色仍是逐格烘的，格沿弧长按材质的交替周期再切（PushStripQuad）。
     MeshChunker strips(kMaxVerts);                 // 顶点色路径（护栏/路缘/标线/缓冲）
     MeshChunker stripsTextured[kSurfaceMapCount];  // 每种贴图一桶
-    MeshChunker barriers(kMaxVerts);
+    MeshChunker barriers(kMaxVerts), fence(kMaxVerts), tyres(kMaxVerts);
+    bool hasFence = false, hasTyres = false;
     // 横向 UV 用**米**。原先是 cell.u0/u1（整条剖面外沿归一化的 0..1）：一条 3 m 的
     // 沥青带在里面只占 0.02，整张 1K 贴图被拉成一条竖线——这就是"路面没有材质"的
     // 一半原因。改成剖面自己的 lateral（米），切片按 slice 插值：跨切片、跨段都连续，
@@ -414,6 +463,27 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         const float u1 =
             lateralAt(cell.corridor, cell, static_cast<float>(cell.slice + 1) / sliceCount);
         MeshChunker& target = surfaceIndex >= 0 ? stripsTextured[surfaceIndex] : strips;
+        if (mat.id == "asphalt_runoff" && surface &&
+            (cell.band == 1 || cell.band == kBandQuadCount-2)) {
+            const bool left = cell.band == 1;
+            const int edge = left ? 2 : kBandBoundaryCount-3;
+            const float kerb = std::fabs(profile.lateral[edge]-profile.lateral[left ? edge+1 : edge-1]);
+            const float apron = std::fabs(profile.lateral[edge]-profile.lateral[left ? edge-1 : edge+1]);
+            if (kerb > .03f && u1-u0 > 1e-5f) {
+                const float stripe = std::min({kerb*.8f, apron, .9f});
+                const float cut = profile.lateral[edge] + (left ? -stripe : stripe);
+                const float mid = Clampf((cut-u0)/(u1-u0),0.f,1.f);
+                const float scale = 1.f / surface->tile;
+                auto section = [&](float t0, float t1, bool paint) {
+                    const Color c = paint ? Color{.08f,.39f,.30f,1} : MaterialColor(mat,cell.d0);
+                    PushPaintSlice(target,&cell.corner[0],n,u0*scale,u1*scale,cell.d0*scale,cell.d1*scale,
+                                   TextureTint(c,*surface),t0,t1,true);
+                };
+                section(0.f,mid,!left);
+                section(mid,1.f,left);
+                continue;
+            }
+        }
         PushStripQuad(target, cell.corner[0], cell.corner[1], cell.corner[2], cell.corner[3], n,
                       mat, cell.d0, cell.d1, u0, u1, surface);
     }
@@ -431,6 +501,11 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         const Material& mat = materials_[static_cast<size_t>(strip.material)];
         const int edgeIndex = strip.left ? 0 : kBandBoundaryCount - 1;
         const float sign = strip.left ? -1.f : 1.f;
+        const bool packs = mat.id == "tyre_fence";
+        const bool screened = packs || mat.id == "catch_fence";
+        Vec3 lastPost{};
+        float lastU = 0.f;
+        bool started = false;
         for (size_t k = strip.firstSegment; k <= strip.lastSegment && k < n; ++k) {
             size_t j = k + 1;
             if (j >= n) {
@@ -452,7 +527,28 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             const Vec3 top = kUp * strip.height;
             const float u0 = c.samples[k].distance * 0.25f;
             const float u1 = j ? c.samples[j].distance * 0.25f : u0 + Length(inB - inA) * 0.25f;
-            PushWallFace(barriers, inA, inB, strip.height, color, u0, u1);
+            if (screened) {
+                const Vec3 postA = (inA + outA) * .5f + top;
+                const Vec3 postB = (inB + outB) * .5f + top;
+                if (!started) { lastPost = postA; lastU = u0; started = true; }
+                // Span several road cells on straights. Shorten the chord in corners.
+                const float step = c.samples[k].curvature > .015f ? 1.5f : 3.5f;
+                if (LengthSq(postB-lastPost) >= step*step || k == strip.lastSegment || !j) {
+                    const Vec3 rise = kUp * 3.f;
+                    const Vec3 normal = Normalize(Cross(postB-lastPost, kUp));
+                    PushQuad(fence, lastPost, postB, lastPost+rise, postB+rise, normal,
+                             Color{1,1,1,1}, lastU, u1, 0.f, 1.f);
+                    lastPost = postB;
+                    lastU = u1;
+                    hasFence = true;
+                }
+            }
+            if (packs) {
+                PushWallFace(tyres, inA, inB, strip.height, Color{1,1,1,1}, 2.f*u0, 2.f*u1);
+                hasTyres = true;
+            } else {
+                PushWallFace(barriers, inA, inB, strip.height, color, u0, u1);
+            }
             PushWallFace(barriers, outA, outB, strip.height, color, u0, u1);
             // 顶面：PushQuad 的约定是"a→b 沿 +right、a→c 沿 +forward"才朝上。墙的
             // 内外方向在一侧恰好是 +right、在另一侧是 -right，所以顶面必须**按横向
@@ -474,6 +570,19 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
     if (panel != kInvalidTexture) textures_.push_back(panel);
     else if (!wallStrips_.empty()) std::fprintf(stderr, "track: wall texture unavailable, using vertex colors\n");
     upload(barriers, panel, false);
+    if (hasFence) {
+        const auto wire = FenceTexture(renderer);
+        if (wire != kInvalidTexture) {
+            textures_.push_back(wire);
+            upload(fence, wire, false, true);
+        } else std::fprintf(stderr, "track: fence texture failed, omitting wire mesh\n");
+    }
+    if (hasTyres) {
+        const auto rubber = TyreTexture(renderer);
+        if (rubber != kInvalidTexture) textures_.push_back(rubber);
+        else std::fprintf(stderr, "track: tyre barrier texture failed, using concrete\n");
+        upload(tyres, rubber == kInvalidTexture ? panel : rubber, false);
+    }
 
     // ---------------- 标线（要素表，V4-P2） ----------------
     // 高度读同一个 BandsAt：倾角/路拱下标线贴在它所在的那块表面上。v3 是沿
@@ -625,6 +734,9 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
         return light.Apply(normal, albedo);
     };
 
+    // Preserve one GPU allocation per distinct material set. In particular,
+    // sharing a 2K facade across 15 buildings saves 14 mipmapped triples.
+    std::vector<TextureHandle> atlasHandles(map.propProtos.size(),kInvalidTexture);
     for (size_t pi = 0; pi < map.propProtos.size(); ++pi) {
         const PropProto& proto = map.propProtos[pi];
 
@@ -690,13 +802,38 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             continue;
         }
         TextureHandle texture = kInvalidTexture;
-        if (!proto.textureBytes.empty()) {
-            const TextureData decoded = DecodeTexture(proto.textureBytes);
+        for (size_t j = 0; j < pi; ++j) {
+            if (atlasHandles[j]==kInvalidTexture) continue;
+            const auto& other = map.propProtos[j];
+            if (proto.textureBytes==other.textureBytes && proto.normalBytes==other.normalBytes &&
+                proto.armBytes==other.armBytes) {
+                texture = atlasHandles[j];
+                break;
+            }
+        }
+        if (texture==kInvalidTexture && !proto.textureBytes.empty()) {
+            TextureData decoded = DecodeTexture(proto.textureBytes);
             if (decoded.pixels) {
+                auto companion = [&](const auto& bytes) -> const uint8_t* {
+                    if (bytes.empty()) return nullptr;
+                    auto image = DecodeTexture(bytes);
+                    if (image.pixels && image.width == decoded.width && image.height == decoded.height)
+                        return image.pixels;
+                    if (image.pixels) FreeTexturePixels(image.pixels);
+                    std::fprintf(stderr,"track: invalid companion texture for %s\n",proto.name.c_str());
+                    return nullptr;
+                };
+                decoded.normalGL = companion(proto.normalBytes);
+                decoded.arm = companion(proto.armBytes);
                 texture = renderer.CreateTexture(decoded);
+                if (decoded.normalGL) FreeTexturePixels(decoded.normalGL);
+                if (decoded.arm) FreeTexturePixels(decoded.arm);
                 FreeTexturePixels(decoded.pixels);
             }
-            if (texture != kInvalidTexture) textures_.push_back(texture);
+            if (texture != kInvalidTexture) {
+                atlasHandles[pi] = texture;
+                textures_.push_back(texture);
+            }
         }
 
         MeshChunker meshes(kMaxVerts);

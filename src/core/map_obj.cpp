@@ -107,6 +107,7 @@ struct ParsedMesh {
     std::vector<uint8_t> colors;
     std::vector<uint32_t> indices;
     std::vector<uint8_t> textureBytes;
+    std::vector<uint8_t> normalBytes, armBytes;
     std::vector<BoxCollider> colliders;
 };
 
@@ -140,6 +141,15 @@ bool ParseObj(const std::string& objPath, ParsedMesh& out) {
                 std::filesystem::path(objPath).parent_path() / it->second.mapKd;
             if (ReadWholeFile(texPath.string(), texBytes)) {
                 out.textureBytes.assign(texBytes.begin(), texBytes.end());
+                // Optional companions alongside the diffuse atlas. Keep
+                // legacy OBJ/MTL files and single-colour props valid.
+                auto companion = [&](const char* suffix, std::vector<uint8_t>& bytes) {
+                    const auto path = texPath.parent_path()/(texPath.stem().string()+suffix);
+                    std::string data;
+                    if (ReadWholeFile(path.string(),data)) bytes.assign(data.begin(),data.end());
+                };
+                companion("_normal.png",out.normalBytes);
+                companion("_arm.png",out.armBytes);
                 haveTexture = true;
             }
         }
@@ -326,6 +336,8 @@ bool LoadPropProtoFromObj(const std::string& objPath, PropProto& out) {
     out.colors = std::move(m.colors);
     out.indices = std::move(m.indices);
     out.textureBytes = std::move(m.textureBytes);
+    out.normalBytes = std::move(m.normalBytes);
+    out.armBytes = std::move(m.armBytes);
     out.colliders = std::move(m.colliders);
     return true;
 }

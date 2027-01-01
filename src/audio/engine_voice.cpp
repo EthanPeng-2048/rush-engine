@@ -65,6 +65,14 @@ public:
             harmonics_.resize(static_cast<std::size_t>(kMaxHarmonics));
         }
 
+        // A reflected pressure wave returns after a round trip along the
+        // exhaust. Size the delay once. No allocation in the device callback.
+        const float travel = params.Opt("engine.pipe_roundtrip_ms", 3.2f);
+        if (!(travel >= .25f && travel <= 30.f)) {
+            why = "engine.pipe_roundtrip_ms out of range";
+            return false;
+        }
+        pipe_.resize(static_cast<size_t>(sr_ * travel * .001f));
         noise_ = MakeWhiteNoise(0x1f1e2d3cu);
         gainLag_.Configure(sr_, 0.015, 0.015);
         Reset();
@@ -73,6 +81,23 @@ public:
 
     void Reset() override {
         theta_ = 0.0;
+        firing_ = 0;
+        cycleStrength_ = 1.f;
+        pulseStrength_ = 1.f;
+        pipeIndex_ = 0;
+        for (float& sample : pipe_) sample = 0.f;
+        exhaustAir_.Configure(FilterType::BandPass,sr_,3100.f,.78f);
+        exhaustAir_.Reset();
+        intake_.Configure(FilterType::BandPass,sr_,365.f,.84f);
+        intake_.Reset();
+        pulseLag_.Configure(sr_,.00031f,.00055f);
+        pulseLag_.Reset(1.f);
+        gear_ = -1;
+        cut_ = lift_ = lastLoad_ = previousHz_ = 0.f;
+        cutDecay_ = std::exp(-1.f/(sr_*.030f));
+        liftDecay_ = std::exp(-1.f/(sr_*.115f));
+        exhaust_.Configure(FilterType::BandPass,sr_,840.f,.82f);
+        exhaust_.Reset();
         cycleMul_ = 1.f;
         rng_ = 0x9e3779b9u;
         // 输入也清掉：Reset 之后不许再看上一场的车辆状态，否则"两个实例同脚本"
@@ -94,26 +119,53 @@ public:
         const float dt = frames > 0 ? static_cast<float>(frames) / sr_ : 0.f;
         UpdateBlock(dt);
         for (int i = 0; i < frames; ++i) {
-            theta_ += kTwoPi * fireHz_ * cycleMul_ / sr_;
+            // Interpolate pitch through the audio block instead of stepping it.
+            const float hz = previousHz_ + (fireHz_-previousHz_)*(i+1.f)/frames;
+            theta_ += kTwoPi * hz * cycleMul_ / sr_;
             if (theta_ >= kTwoPi) {
                 theta_ -= kTwoPi;
+                firing_ = (firing_ + 1) % 6;
                 // 逐循环抖动：每次点火循环换一个频率微扰，听感上是"喘"而不是
                 // 整体音高抖动。RNG 是对象私有的，所以逐位可复现。
                 rng_ = rng_ * 1664525u + 1013904223u;
                 const float r = static_cast<float>(rng_ >> 8) / 8388608.f - 1.f;
                 cycleMul_ = 1.f + jitter_ * r;
+                // Uneven runner lengths and combustion pressure break up the
+                // otherwise perfectly periodic high-rpm oscillator.
+                constexpr float runner[6] = {1.15f, .89f, .96f, 1.11f, .95f, .94f};
+                cycleStrength_ = runner[firing_] * (1.f + .24f*r);
+                pulseStrength_ = lift_ * (r > .64f ? 1.f : .08f);
             }
 
-            const float theta = static_cast<float>(theta_);
+            // Half orders need two firings to complete their period.
+            const float theta = static_cast<float>(theta_ + (firing_ % 2 ? kTwoPi : 0.));
+            const float crank = static_cast<float>((theta_+firing_*kTwoPi)/6.);
             float sum = 0.f;
             for (int k = 0; k < count_; ++k) sum += amp_[k] * std::sin(order_[k] * theta + phase_[k]);
 
             // 燃烧粗糙感：噪声带中心跟着点火频率走，并随点火相位起伏。
-            const float rough = rough_.Process(noise_->Next());
-            sum += rough * noiseGain_ * (0.60f + 0.40f * std::sin(theta));
+            const float white = noise_->Next();
+            const float rough = rough_.Process(white);
+            const float pulse = .5f+.5f*std::sin(theta);
+            const float exhaust = exhaust_.Process(white);
+            const float pressure = pulseLag_.Process(cycleStrength_);
+            sum *= pressure;
+            sum += .13f*std::sin(2.f*crank) + .085f*std::sin(4.f*crank+.43f);
+            sum += intake_.Process(white)*(.72f+.54f*loadLag_.Value());
+            sum += rough * noiseGain_ * (.30f+.70f*pulse);
+            sum += exhaust * (.35f+lift_*1.4f) * (.4f+pulse);
+            const float blast = exhaustAir_.Process(white);
+            sum += blast * (.11f+.28f*loadLag_.Value()+pulseStrength_) * (.4f+pulse);
+            const float reflected = pipe_[pipeIndex_];
+            pipe_[pipeIndex_] = .43f*sum - .32f*reflected;
+            if (++pipeIndex_ == pipe_.size()) pipeIndex_=0;
+            sum = (.92f*sum + .33f*reflected) * (1.f-cut_);
+            cut_ *= cutDecay_;
+            lift_ *= liftDecay_;
 
             dst[i] += sum * gainLag_.Process(gainTarget_);
         }
+        previousHz_ = fireHz_;
     }
 
 private:
@@ -126,6 +178,10 @@ private:
         float load = input_.throttle;
         if (load < 0.f) load = 0.f;
         if (load > 1.f) load = 1.f;
+        if (gear_ >= 1 && input_.gear > gear_ && lastLoad_ > .3f) cut_ = .86f;
+        if (lastLoad_ - load > .2f && rpm > 5000.f) lift_ = lastLoad_-load;
+        gear_ = input_.gear;
+        lastLoad_ = load;
         load = loadLag_.Process(load);
         fireHz_ = rpm * ignitionsPerRev_ / 60.f;
         if (fireHz_ < 1.f) fireHz_ = 1.f;
@@ -137,7 +193,12 @@ private:
         const float limitHz = maxHzFrac_ * sr_;
         for (const EngineHarmonicRow& row : harmonics_) {
             if (row.order * fireHz_ > limitHz) break;
-            amp_[count_] = row.amplitude * (1.f + row.loadSlope * load);
+            // Fixed exhaust resonance: orders sweep through it as rpm rises.
+            const float hz = row.order * fireHz_;
+            const float d = (hz-1180.f)/520.f;
+            const float formant = .9f+.22f/(1.f+d*d);
+            const float air = row.order > 2.f ? .52f+.48f*load : 1.f;
+            amp_[count_] = row.amplitude * (1.f + row.loadSlope * load) * air * formant;
             order_[count_] = row.order;
             phase_[count_] = row.phaseDeg * 0.01745329252f;
             noiseWeightSum_ += row.roughness;
@@ -148,7 +209,7 @@ private:
         noiseGain_ = roughGain_ * noiseWeightSum_ * (0.35f + 0.65f * load);
 
         const float levelDb = tables_->LevelDb(rpm);
-        gainTarget_ = gain_ * levelGain_ * std::pow(10.f, levelDb / 20.f);
+        gainTarget_ = (.74f + .26f*load) * gain_ * levelGain_ * std::pow(10.f, levelDb / 20.f);
     }
 
     float sr_ = 48000.f;
@@ -166,7 +227,16 @@ private:
 
     AudioSourceInput input_{};
     OnePoleLag rpmLag_, loadLag_, gainLag_;
-    Biquad rough_;
+    Biquad rough_, exhaust_;
+    int firing_ = 0;
+    OnePoleLag pulseLag_;
+    Biquad exhaustAir_, intake_;
+    float cycleStrength_ = 1.f, pulseStrength_ = 1.f;
+    std::vector<float> pipe_;
+    size_t pipeIndex_ = 0;
+    int gear_ = -1;
+    float previousHz_ = 0.f, lastLoad_ = 0.f, cut_ = 0.f, lift_ = 0.f;
+    float cutDecay_ = 0.f, liftDecay_ = 0.f;
     std::unique_ptr<INoiseSource> noise_;
     std::uint32_t rng_ = 0x9e3779b9u;
 

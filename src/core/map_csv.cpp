@@ -523,7 +523,10 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
         while (std::getline(in, line)) {
             if (IsCommentOrEmpty(line)) continue;
             const std::vector<std::string> f = SplitCsv(line);
-            if (f.size() < 3) continue;
+            if (f.size() < 3) {
+                Fail("zones.csv: incomplete zone " + line);
+                return MapData{};
+            }
             const std::string kind = Lower(f[0]);
             ZoneKind zk = ZoneKind::Drs;
             if (kind == "drs") {
@@ -532,16 +535,30 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
                 zk = ZoneKind::PitSpeed;
             } else if (kind == "sector") {
                 zk = ZoneKind::Sector;
+            } else if (kind == "runoff_left" || kind == "runoff_right") {
+                zk = kind == "runoff_left" ? ZoneKind::RunoffLeft : ZoneKind::RunoffRight;
             } else {
-                continue;
+                Fail("zones.csv: unknown kind " + kind);
+                return MapData{};
             }
             Zone zone;
             zone.kind = zk;
-            zone.startFrac = Clampf(std::stof(f[1]), 0.f, 1.f);
-            zone.endFrac = Clampf(std::stof(f[2]), 0.f, 1.f);
-            if (zone.endFrac <= zone.startFrac) continue;
-
-            if (map.corridors.empty()) continue;
+            if (zk == ZoneKind::RunoffLeft || zk == ZoneKind::RunoffRight) {
+                if (f.size() != 5 || (zone.material = matBuilder.IndexOf(f[4])) < 0) {
+                    Fail("zones.csv: missing or unknown runoff material in " + line);
+                    return MapData{};
+                }
+            }
+            auto fraction = [](const std::string& field, float& out) {
+                char* end = nullptr;
+                out = std::strtof(field.c_str(), &end);
+                return end != field.c_str() && *end == 0 && out >= 0.f && out <= 1.f;
+            };
+            if (!fraction(f[1], zone.startFrac) || !fraction(f[2], zone.endFrac) ||
+                zone.endFrac <= zone.startFrac || (zone.material < 0 && f.size() > 4)) {
+                Fail("zones.csv: invalid interval or columns in " + line);
+                return MapData{};
+            }
             const std::string corridorName = f.size() >= 4 && !f[3].empty() ? f[3] : "main";
             int target = -1;
             for (size_t ci = 0; ci < map.corridors.size(); ++ci) {

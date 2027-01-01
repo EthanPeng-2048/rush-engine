@@ -131,6 +131,7 @@ struct AudioSourceInput {
     int gear = 1;              // 1..N，0 = 倒挡
     bool lockup = false;       // 有轮子处于锁死
     bool grounded = true;
+    float trackside = 0.f; // 0 open field, 1 alongside occupied stands
 };
 
 // 混音总线。表计与独奏（测量）都按这个顺序。

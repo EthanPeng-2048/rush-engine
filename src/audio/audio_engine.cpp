@@ -41,6 +41,32 @@ PanGains EqualPower(float pan) {
     return out;
 }
 
+#include "trackside.inc"
+
+// Single producer, single mixer. Exchange the spare slot with a dirty bit.
+// Neither thread ever writes the other thread's private slot.
+template<class T> struct AudioMailbox {
+    T slots[3]{};
+    int reader = 0, writer = 1;
+    std::atomic<int> spare{2};
+    void Publish(const T& value) {
+        slots[writer] = value;
+        writer = spare.exchange(writer | 4, std::memory_order_acq_rel) & 3;
+    }
+    const T& Read() {
+        if (spare.load(std::memory_order_acquire) & 4)
+            reader = spare.exchange(reader, std::memory_order_acq_rel) & 3;
+        return slots[reader];
+    }
+    const T& Current() const { return slots[reader]; }
+    void Reset() { // Only while stopped.
+        for (auto& slot : slots) slot = T{};
+        reader = 0;
+        writer = 1;
+        spare.store(2, std::memory_order_relaxed);
+    }
+};
+
 }  // namespace
 
 struct AudioEngine::Impl {
@@ -55,6 +81,7 @@ struct AudioEngine::Impl {
 
     bool limiterEnabled = true;
     float reverbWet = 0.f;
+    Trackside trackside;
     float master = 1.f;
     float busGain[kBusCount]{};
     float busPan[kBusCount]{};
@@ -63,11 +90,8 @@ struct AudioEngine::Impl {
     std::vector<float> scratch;  // blockFrames
     std::vector<float> stereo;   // 2 × blockFrames
 
-    AudioSourceInput inputBuf[2];
-    std::atomic<int> inputPublished{0};
-
-    AudioNeighborInput neighborBuf[2][kAudioMaxNeighbors];
-    std::atomic<int> neighborPublished{0};
+    AudioMailbox<AudioSourceInput> inputs;
+    AudioMailbox<AudioNeighborInput> neighbors[kAudioMaxNeighbors];
 
     AudioEvent eventRing[kEventRing];
     std::atomic<unsigned> eventHead{0};
@@ -82,14 +106,6 @@ struct AudioEngine::Impl {
     Meters meters;
     TruePeakInterpolator tpL, tpR;
 
-    void PublishNeighbors() {
-        const int slot = 1 - neighborPublished.load(std::memory_order_acquire);
-        for (int i = 0; i < kAudioMaxNeighbors; ++i) {
-            if (neighborSink != nullptr) neighborSink->Set(i, neighborBuf[slot][i]);
-        }
-        neighborPublished.store(slot, std::memory_order_release);
-    }
-
     void DrainEvents() {
         if (eventSink == nullptr) return;
         unsigned tail = eventTail.load(std::memory_order_relaxed);
@@ -103,9 +119,10 @@ struct AudioEngine::Impl {
     }
 
     void RenderBlock(float* out, int frames) {
-        const int published = inputPublished.load(std::memory_order_acquire);
-        const AudioSourceInput& input = inputBuf[published];
-        PublishNeighbors();
+        const auto& input = inputs.Read();
+        for (int i = 0; i < kAudioMaxNeighbors; ++i) {
+            if (neighborSink) neighborSink->Set(i, neighbors[i].Read());
+        }
         DrainEvents();
 
         for (float& v : busBuf) v = 0.f;
@@ -128,18 +145,17 @@ struct AudioEngine::Impl {
         for (int bus = 0; bus < kBusCount; ++bus) pan[bus] = EqualPower(busPan[bus]);
         // 邻车总线的声像跟着最近那辆邻车的方位（azimuthDeg: 0 = 正前，+ = 左）。
         {
-            const int slotIndex = neighborPublished.load(std::memory_order_relaxed);
             int nearest = -1;
             float nearestDistance = 1e30f;
             for (int i = 0; i < kAudioMaxNeighbors; ++i) {
-                if (!neighborBuf[slotIndex][i].active) continue;
-                if (neighborBuf[slotIndex][i].distanceM < nearestDistance) {
-                    nearestDistance = neighborBuf[slotIndex][i].distanceM;
+                if (!neighbors[i].Current().active) continue;
+                if (neighbors[i].Current().distanceM < nearestDistance) {
+                    nearestDistance = neighbors[i].Current().distanceM;
                     nearest = i;
                 }
             }
             if (nearest >= 0) {
-                const float azRad = neighborBuf[slotIndex][nearest].azimuthDeg * 0.01745329252f;
+                const float azRad = neighbors[nearest].Current().azimuthDeg * 0.01745329252f;
                 pan[static_cast<int>(AudioBus::Neighbor)] = EqualPower(-std::sin(azRad));
             }
         }
@@ -158,6 +174,9 @@ struct AudioEngine::Impl {
                 l += mono * pan[bus].left;
                 r += mono * pan[bus].right;
             }
+            const int e = static_cast<int>(AudioBus::Engine);
+            trackside.Mix(input.trackside, busBuf[e*config.blockFrames+i]*busGain[e],
+                          busGain[static_cast<int>(AudioBus::Wind)], l, r);
             stereo[static_cast<std::size_t>(i) * 2 + 0] = l * master;
             stereo[static_cast<std::size_t>(i) * 2 + 1] = r * master;
         }
@@ -185,9 +204,8 @@ struct AudioEngine::Impl {
             meters.dopplerRatio = sources[static_cast<std::size_t>(neighborIndex)]->MeterValue();
         }
         int active = 0;
-        const int neighborSlot = neighborPublished.load(std::memory_order_relaxed);
         for (int i = 0; i < kAudioMaxNeighbors; ++i) {
-            active += neighborBuf[neighborSlot][i].active ? 1 : 0;
+            active += neighbors[i].Current().active ? 1 : 0;
         }
         meters.activeNeighbors = active;
         meters.eventsDropped = eventsDropped.load(std::memory_order_relaxed);
@@ -214,6 +232,7 @@ rush::Result<std::unique_ptr<AudioEngine>> AudioEngine::Create(const Config& con
     impl.tables = std::move(*result);
 
     const float sr = static_cast<float>(config.sampleRate);
+    impl.trackside.Prepare(sr,impl.tables);
     IEventSink* eventSink = nullptr;
     INeighborSink* neighborSink = nullptr;
     impl.sources.push_back(MakeEngineVoice());
@@ -285,9 +304,7 @@ int AudioEngine::BlockFrames() const { return impl_->config.blockFrames; }
 
 void AudioEngine::SetInput(const AudioSourceInput& input) {
     Impl& impl = *impl_;
-    const int slot = 1 - impl.inputPublished.load(std::memory_order_relaxed);
-    impl.inputBuf[slot] = input;
-    impl.inputPublished.store(slot, std::memory_order_release);
+    impl.inputs.Publish(input);
 }
 
 void AudioEngine::SetErsSeason(const char* season) {
@@ -333,8 +350,7 @@ void AudioEngine::PushEvent(const AudioEvent& event) {
 void AudioEngine::SetNeighbor(int index, const AudioNeighborInput& input) {
     if (index < 0 || index >= kAudioMaxNeighbors) return;
     Impl& impl = *impl_;
-    const int slot = 1 - impl.neighborPublished.load(std::memory_order_relaxed);
-    impl.neighborBuf[slot][index] = input;
+    impl.neighbors[index].Publish(input);
 }
 
 void AudioEngine::RenderInterleaved(float* stereo, int frames) {
@@ -366,6 +382,7 @@ void AudioEngine::ResetState() {
     impl.limiter->Reset();
     impl.bypass->Reset();
     impl.reverb->Reset();
+    impl.trackside.Reset();
     impl.tpL.Reset();
     impl.tpR.Reset();
     // 回到"刚构造"的状态：事件队列、输入、邻车输入、表计都不能留上一场的残渣，
@@ -373,15 +390,8 @@ void AudioEngine::ResetState() {
     impl.eventHead.store(0, std::memory_order_relaxed);
     impl.eventTail.store(0, std::memory_order_relaxed);
     impl.eventsDropped.store(0, std::memory_order_relaxed);
-    impl.inputBuf[0] = AudioSourceInput{};
-    impl.inputBuf[1] = AudioSourceInput{};
-    impl.inputPublished.store(0, std::memory_order_relaxed);
-    for (int slot = 0; slot < 2; ++slot) {
-        for (int i = 0; i < kAudioMaxNeighbors; ++i) {
-            impl.neighborBuf[slot][i] = AudioNeighborInput{};
-        }
-    }
-    impl.neighborPublished.store(0, std::memory_order_relaxed);
+    impl.inputs.Reset();
+    for (auto& neighbor : impl.neighbors) neighbor.Reset();
     ResetMeters();
 }
 

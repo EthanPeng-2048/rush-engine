@@ -107,7 +107,7 @@ public:
                 if (!car.in.active) continue;
                 // --- 合成器 ---------------------------------------------------
                 car.theta += kTwoPi * car.fireHz * invSr;
-                if (car.theta >= kTwoPi) car.theta -= kTwoPi;
+                if (car.theta >= 2.*kTwoPi) car.theta -= 2.*kTwoPi;
                 const float theta = static_cast<float>(car.theta);
                 float sample = 0.f;
                 for (std::size_t k = 0; k < harmonics_.size(); ++k) {

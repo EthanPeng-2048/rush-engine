@@ -1338,12 +1338,13 @@ public:
         return aero_.StateRef().partHealth[static_cast<int>(part)];
     }
 
-    void Render(IRenderer& renderer, const Color& tint) const;
+    void Render(IRenderer& renderer, const Color& tint,
+                CarPresentation view = {}) const;
     // Snapshot-friendly draw: no IPhysicsWorld access — used by the async
     // render stage from a published VehicleState + chassis transform.
     static void RenderPose(IRenderer& renderer, const Transform& chassis,
                            const VehicleState& state, const VehicleParams& params,
-                           const Color& tint);
+                           const Color& tint, CarPresentation view = {});
 
 private:
     void UpdateDamageFromContact(const ContactEvent& event);
