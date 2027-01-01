@@ -574,7 +574,7 @@ rush::Result<BodyHandle> RushPhysicsCore::CreateBody(const BodyDesc& desc) {
     def.position = ToRpc(desc.transform.position);
     // rpcBodyDef takes axis+angle; convert from quaternion.
     const Quat& q = desc.transform.rotation;
-    const float sinHalf = std::sqrt(std::max(0.f, 1.f - q.w * q.w));
+    const float sinHalf = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
     if (sinHalf > 1e-5f) {
         def.axis = rpcVec3{q.x / sinHalf, q.y / sinHalf, q.z / sinHalf};
         def.angle = 2.f * std::atan2(sinHalf, q.w);
@@ -725,12 +725,12 @@ rush::Result<void> RushPhysicsCore::SetTransform(BodyHandle handle, const Transf
     const Vec3 center =
         transform.position + Rotate(transform.rotation, FromRpc((*body)->GetLocalCenter()));
     const Quat& q = transform.rotation;
-    const float sinHalf = std::sqrt(std::max(0.f, 1.f - q.w * q.w));
+    const float sinHalf = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
     if (sinHalf > 1e-5f) {
         (*body)->SetTransform(ToRpc(center), rpcVec3{q.x / sinHalf, q.y / sinHalf, q.z / sinHalf},
                               2.f * std::atan2(sinHalf, q.w));
     } else {
-        (*body)->SetTransform(ToRpc(center));
+        (*body)->SetTransform(ToRpc(center), rpcVec3{0.f, 1.f, 0.f}, 0.f);
     }
     return {};
 }

@@ -344,7 +344,7 @@ void rpcScene::SolveIslandsBatched( bool rebuild )
 		// world inertia) has to be refreshed. Rebuilding the DFS + slices here
 		// was 0.41 ms/substep in a 120-car crush — 3.3 ms per frame at 480 Hz.
 		for ( i32 i = 0; i < islandCount; ++i )
-			m_islands[ (size_t)i ].Initialize( );
+			m_islands[ (size_t)i ].Initialize( true );
 	}
 
 	if ( m_statsEnabled )
@@ -656,6 +656,7 @@ void rpcScene::SyncAndFind( bool detect )
 //--------------------------------------------------------------------------------------------------
 rpcBody* rpcScene::CreateBody( const rpcBodyDef& def )
 {
+	m_islandsValid = false;
 	rpcBody* body = (rpcBody*)m_heap.Allocate( sizeof( rpcBody ) );
 	// Heap exhausted: never placement-new onto NULL (that was the dense-map
 	// 0xC0000005). Callers (rpc_impl) already treat NULL as a hard error.
@@ -684,6 +685,7 @@ rpcBody* rpcScene::CreateBody( const rpcBodyDef& def )
 //--------------------------------------------------------------------------------------------------
 void rpcScene::RemoveBody( rpcBody* body )
 {
+	m_islandsValid = false;
 	assert( m_bodyCount > 0 );
 
 	m_contactManager.RemoveContactsFromBody( body );
@@ -721,20 +723,8 @@ void rpcScene::RemoveBody( rpcBody* body )
 //--------------------------------------------------------------------------------------------------
 void rpcScene::RemoveAllBodies( )
 {
-	rpcBody* body = m_bodyList;
-
-	while ( body )
-	{
-		rpcBody* next = body->m_next;
-
-		body->RemoveAllBoxes( );
-
-		m_heap.Free( body );
-
-		body = next;
-	}
-
-	m_bodyList = NULL;
+	while ( m_bodyList )
+		RemoveBody( m_bodyList );
 }
 
 //--------------------------------------------------------------------------------------------------

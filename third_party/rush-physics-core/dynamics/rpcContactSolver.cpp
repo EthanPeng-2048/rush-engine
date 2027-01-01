@@ -25,6 +25,7 @@
 //--------------------------------------------------------------------------------------------------
 
 #include "rpcContactSolver.h"
+#include <cmath>
 #include "rpcContact.h"
 #include "rpcIsland.h"
 #include "../common/rpcMemory.h"
@@ -158,31 +159,6 @@ void rpcContactSolver::Solve( )
 			// relative velocity at contact
 			rpcVec3 dv = vB + rpcCross( wB, c->rb ) - vA - rpcCross( wA, c->ra );
 
-			// Friction
-			if ( m_enableFriction )
-			{
-				for ( i32 i = 0; i < 2; ++i )
-				{
-					r32 lambda = -rpcDot( dv, cs->tangentVectors[ i ] ) * c->tangentMass[ i ];
-
-					// Calculate frictional impulse
-					r32 maxLambda = cs->friction * c->normalImpulse;
-
-					// Clamp frictional impulse
-					r32 oldPT = c->tangentImpulse[ i ];
-					c->tangentImpulse[ i ] = rpcClamp( -maxLambda, maxLambda, oldPT + lambda );
-					lambda = c->tangentImpulse[ i ] - oldPT;
-
-					// Apply friction impulse
-					rpcVec3 impulse = cs->tangentVectors[ i ] * lambda;
-					vA -= impulse * cs->mA;
-					wA -= cs->iA * rpcCross( c->ra, impulse );
-
-					vB += impulse * cs->mB;
-					wB += cs->iB * rpcCross( c->rb, impulse );
-				}
-			}
-
 			// Normal
 			{
 				dv = vB + rpcCross( wB, c->rb ) - vA - rpcCross( wA, c->ra );
@@ -205,6 +181,29 @@ void rpcContactSolver::Solve( )
 
 				vB += impulse * cs->mB;
 				wB += cs->iB * rpcCross( c->rb, impulse );
+			}
+
+			// Project the accumulated impulse onto the Coulomb disk using
+			// this iteration's normal impulse, including on contact release.
+			if ( m_enableFriction )
+			{
+				dv = vB + rpcCross( wB, c->rb ) - vA - rpcCross( wA, c->ra );
+				r32 pt[2];
+				for ( int k = 0; k < 2; ++k )
+					pt[k] = c->tangentImpulse[k] - rpcDot( dv, cs->tangentVectors[k] ) * c->tangentMass[k];
+				const r32 radius = cs->friction * c->normalImpulse;
+				const r32 norm = std::sqrt( pt[0] * pt[0] + pt[1] * pt[1] );
+				const r32 scale = norm > radius ? radius / norm : 1.f;
+				for ( int k = 0; k < 2; ++k )
+				{
+					const r32 next = pt[k] * scale;
+					const rpcVec3 impulse = cs->tangentVectors[k] * (next - c->tangentImpulse[k]);
+					c->tangentImpulse[k] = next;
+					vA -= impulse * cs->mA;
+					wA -= cs->iA * rpcCross( c->ra, impulse );
+					vB += impulse * cs->mB;
+					wB += cs->iB * rpcCross( c->rb, impulse );
+				}
 			}
 		}
 

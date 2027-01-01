@@ -9,6 +9,7 @@ module;
 #include <string>
 #include <vector>
 #include "CarModelData.h"
+#include <rush/core/WheelAxes.h>
 
 module rush.engine.physics;
 import rush.engine.core;
@@ -18,8 +19,15 @@ namespace apex {
 
 namespace {
 
-// Wheel index convention: 0=FL, 1=FR, 2=RL, 3=RR.
-constexpr int kFrontLeft = 0, kFrontRight = 1, kRearLeft = 2, kRearRight = 3;
+using namespace wheel;
+
+float BodySlipBeta(const CarFrame& f) {
+    return std::atan2(Dot(f.velocity, f.left), std::max(std::fabs(f.forwardSpeed), 3.f));
+}
+float Correction(float beta, float excess, float betaGain, float yawGain) {
+    return beta * betaGain - excess * yawGain;
+}
+
 
 bool IsFront(int wheel) { return wheel < 2; }
 
@@ -154,7 +162,7 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
             const float spinSign =
                 std::fabs(omega_) > 0.5f ? Signf(omega_) : Signf(vLong + 1e-3f);
             omega_ += dt * (driveForce * r - brakeForce * r * spinSign) / Iw;
-            omega_ = Clampf(omega_, -260.f, 260.f);
+
         }
         return out;
     }
@@ -162,8 +170,8 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
     const float vRef = std::max(std::fabs(vLong), params_.slipDenomFloor);
 
     // --- Lateral: transient slip angle (relaxation length) ---------------
-    const float alphaTarget = std::atan2(vLat, std::max(std::fabs(vLong), 2.f));
-    const float relaxRate = std::min(1.f, dt * std::max(std::fabs(vLong), 4.f) / params_.relaxLength);
+    const float alphaTarget = std::atan2(vLat, std::max(std::fabs(vLong), params_.slipDenomFloor));
+    const float relaxRate = std::min(1.f, dt * std::max(std::fabs(vLong), 10.f) / params_.relaxLength);
     alpha_ += (alphaTarget - alpha_) * relaxRate;
     const float tanA = std::tan(alpha_);
 
@@ -184,11 +192,8 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
     // σ=|tanα| 且曲线是奇函数，于是 Fy 与旧实现逐位同值 —— 侧向的标定不动，
     // 差异只出现在纵向与组合滑移（docs/tyre-model-v2.md §3.1/§4）。
     //
-    // 纵向滑移由**隐式**轮速解给出（半隐式 Newton 一步）：
-    //   κ* = κ_free − c·Fx(κ*),  c = dt·r²/(Iw·vRef)
-    //   Fx(κ*) ≈ Fx(κ_free) + k·(κ*−κ_free)  ⇒  κ* = (κ_free + c·(k·κ_free − Fx(κ_free)))/(1 + c·k)
-    // 分母在峰后（k<0）钳到 0.25 保稳。旧实现用的是"接触阻尼器"近似，力 ∝ 速度
-    // 残差、没有峰值滑移率，深滑移不掉力、零速附近还会形成极限环。
+    // Backward Euler: k = kFree - cImp * Fx(k). Iterate a positive
+    // secant stiffness so the contact torque cannot reverse free slip.
     const float spinSign = std::fabs(omegaEntry) > 0.5f ? Signf(omegaEntry) : Signf(vLong + 1e-3f);
     // 滚阻与刹车都抵抗转动，力矩项同号；但**只有刹车**能触发下面的握住分支。
     const float omegaFree =
@@ -196,26 +201,16 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
                : omega_ + dt * (driveForce * r - (brakeForce + rollResistForce) * r * spinSign) / Iw;
     const float kappaFree = (omegaFree * r - vLong) / vRef;
 
-    // 隐式求 κ*：κ* = κ_free − c·Fx(κ*)（c = dt·r²/(Iw·vRef)）。用**割线**刚度
-    // k_s = |Fx(κ_free)/κ_free| 做一步 Newton —— 不能用 s=0 处的曲线斜率，
-    // 那会在深度滑移处外推出"力几乎归零"的假象（本改动的第一版就是这么错的）。
-    // 物理含义：轮子转动惯量限制了这一帧能建立多少力，所以低滑移区力会随
-    // vRef 变小而被惯性限住 —— 这正是 ABS 存在的理由。
     const float cImp = dt * r * r / (Iw * vRef);
-    const float fFreeMag = peak * curve(std::fabs(kappaFree));
-    const float kSecant = std::fabs(kappaFree) > 1e-4f ? fFreeMag / std::fabs(kappaFree)
-                                                       : peak * curveSlope0;
-    const float fFreeSigned = kappaFree < 0.f ? -fFreeMag : fFreeMag;
-    const float kappaStar =
-        kappaFree - cImp * fFreeSigned / std::max(0.25f, 1.f + cImp * kSecant);
+    float kappaStar = kappaFree;
+    for (int it = 0; it < (slaved ? 1 : 4); ++it) {
+        const float sigma = std::hypot(kappaStar, tanA);
+        const float stiffness = peak * (sigma > 1e-6f ? curve(sigma) / sigma : curveSlope0);
+        kappaStar = kappaFree / (1.f + cImp * stiffness);
+    }
 
     // 合成滑移与力：模长走同一条曲线，方向沿滑移方向（摩擦圆）。
     //
-    // 解两次而不是一次：轮子被刹车握住的子步里，力必须按**实际轮速**（ω=0，
-    // 即 κ_lock = −v/vRef）重算。只把 ω 钳到 0、力却仍用锁定前那个 κ，下一步
-    // 轮胎反力又把轮子推成正转，于是 κ 反号、力反号 —— 实测这就是"踩着刹车
-    // 以 0.07 m/s 无限蠕行、10 s 漂 0.21 m"的成因
-    // （docs/feel-metrics.md §6 O-2 补正三）。
     struct Contact {
         float fx = 0.f;
         float fy = 0.f;
@@ -232,21 +227,23 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
                       -1.15f * peak, 1.15f * peak);
         return c;
     };
-    Contact contact = solveContact(kappaStar);
+
 
     // 纵向松弛（与侧向 `alpha_` 对称，T-16）：力不在一个子步里跳到滑移的瞬时值，
     // 而是在 `relaxLength` 上建立。没有它时，零速附近的纵向力是**速度的立即函数**
     // —— 低速刚度 Σ2·peak·By·C/vRef ≈ 627 kN/(m/s)，是 240 Hz 显式积分稳定上限
     // 2m/dt = 384 kN/(m/s) 的 1.63 倍，力因此退化成继电器：踩住刹车在 7.4% 合成坡上
     // 仍以约 1 cm/s 行走、8 s 漂 0.084 m（docs/tyre-model-v2.md §6.5 ④）。
-    // 速率里的 `max(|vLong|, 4)` 与侧向那条用同一个地板同一个理由：v→0 时松弛不能
+    // 速率里的 `max(|vLong|, 10)` 与侧向那条用同一个地板同一个理由：v→0 时松弛不能
     // 停摆，否则静摩擦又被冻成一个不衰减的力（那正是 §6.4 毛刷失败的原因）。
     const float kappaRate =
         std::min(1.f, dt * std::max(std::fabs(vLong), 10.f) / params_.relaxLength);
 
     float kappaTarget = kappaStar;   // slaved 轮没有轮速自由度，目标就是隐式解
     if (!slaved) {
-        const float omegaTire = omegaFree - dt * contact.fx * r / Iw;
+        // Recover spin from the SAME implicit slip. Re-evaluating a
+        // nonlinear force here as an explicit impulse can overshoot zero.
+        const float omegaTire = (vLong + kappaStar * vRef) / r;
         // 刹车是单向的：能把轮子刹停，永远不能把它拖着倒转 —— 而且这条在**任何
         // 速度**都成立。旧写法把它门在 |vLong| > 0.5 m/s 上，于是步行速度以下
         // 刹车把轮子倒拖、轮胎反力再把刚停住的车推开，踩着刹车根本停不下来。
@@ -259,14 +256,14 @@ TireModel::Output TireModel::Compute(float verticalLoad, const Vec3& contactVelo
             omega_ = 0.f;
             kappaTarget = (0.f - vLong) / vRef;
         } else {
-            omega_ = Clampf(omegaTire, -260.f, 260.f);
+            omega_ = omegaTire;
         }
     }
     // 松弛状态**所有轮**都要推进（包括 slaved 的驱动后轴）：早期版本只在
     // `!slaved` 分支里写它，于是后轴的 kappaRelax_ 永远是 0、接触力被算成 0 ——
     // 车只剩前轴，连加速都做不到（drive-test 的 ers 两条当场红）。
     kappaRelax_ += (kappaTarget - kappaRelax_) * kappaRate;
-    contact = solveContact(kappaRelax_);
+    const Contact contact = solveContact(kappaRelax_);
 
     // Slip from the wheel speed that actually runs **this substep**. For a free
     // wheel that is the post-branch `omega_` — the lock branch above pins it to 0
@@ -388,7 +385,7 @@ Engine::StepOutput Engine::Step(const StepInput& in) {
 
     // 6. Crank integration against the driveline load; the energy store adds
     //    its deploy power as crank torque.
-    const float ersCrank = in.ersPower > 0.f ? in.ersPower / std::max(6.f, st_.omega) : 0.f;
+    const float ersCrank = in.ersPower / std::max(6.f, st_.omega);
     const float net = gas - friction - in.loadTorque + ersCrank;
     st_.omega += net / std::max(0.1f, in.inertia) * dt;
     st_.omega = std::max(0.f, st_.omega);
@@ -459,8 +456,7 @@ Transmission::Output Transmission::Compute(const CarInput& intent, float crankTo
 
     // Engine braking is inside crankTorque (friction + pumping at the crank),
     // so no separate wheel-side engine-brake term. Service brakes:
-    float brakeForce = intent.brake * params_.brakeForceMax;
-    if (intent.handbrake) brakeForce += params_.brakeForceMax * 0.65f;
+    const float brakeForce = intent.brake * params_.brakeForceMax;
 
     // Split to wheels: axle-level drive (the Differential splits it between
     // the driven wheels), brake 60:40 front-biased per wheel.
@@ -468,10 +464,10 @@ Transmission::Output Transmission::Compute(const CarInput& intent, float crankTo
     const float brakeRear = brakeForce * 0.4f * 0.5f * rearBrakeScale;
 
     out.rearAxleDrive = driveForce;
-    out.brakePerWheel[kFrontLeft] = brakeFront;
-    out.brakePerWheel[kFrontRight] = brakeFront;
-    out.brakePerWheel[kRearLeft] = brakeRear;
-    out.brakePerWheel[kRearRight] = brakeRear;
+    out.brakePerWheel[kFrontMinusX] = brakeFront;
+    out.brakePerWheel[kFrontPlusX] = brakeFront;
+    out.brakePerWheel[kRearMinusX] = brakeRear;
+    out.brakePerWheel[kRearPlusX] = brakeRear;
     return out;
 }
 
@@ -479,8 +475,7 @@ void Transmission::Reset() { st_ = State{}; }
 
 // --- Differential -----------------------------------------------------------
 
-Differential::Output Differential::Step(const Input& in) {
-    Output out;
+void Differential::Step(const Input& in) {
     const float r = std::max(in.wheelRadius, 1e-3f);
     const float T_axle = in.axleDrive * r;
 
@@ -491,32 +486,27 @@ Differential::Output Differential::Step(const Input& in) {
     const float ramp = accel ? params_.rampAccel : params_.rampDecel;
     const float lock = accel ? params_.lockFactorAccel : params_.lockFactorDecel;
 
-    // Bias law: preload + ramp on the split, capped at lockFactor * |T_axle|.
-    const float omegaDiff = 2.f * st_.delta;  // wL - wR
-    const float biasMax = lock * std::fabs(T_axle);
-    const float biasTarget = Clampf(preload + ramp * omegaDiff, -biasMax, biasMax);
+    // Predict the free split in torque units. Preload is a capacity, not
+    // a signed command: static friction can hold zero split without ever
+    // creating one. Solve the viscous ramp against the end-of-step speed.
+    const float dt = std::max(in.dt, 1e-5f);
+    const float inertiaRate = 2.f * std::max(in.wheelInertia, 1e-3f) / dt;
+    const float effective = inertiaRate * (1.f + params_.deltaDamping * dt);
+    const float freeTorque = inertiaRate * st_.delta - in.fxTorqueDiff;
+    const float demand = std::fabs(freeTorque);
+    const float slip = std::min(params_.deltaMax,
+                                std::max(0.f, demand - preload) / (effective + 2.f * ramp));
+    const float target = -std::copysign(preload + 2.f * ramp * slip, freeTorque);
 
-    // Slew limit: a preload step must not slam the bias torque in one
-    // substep (avoids oscillation at 240 Hz).
-    const float biasStep = params_.biasRateLimit * std::max(in.dt, 1e-5f);
-    st_.bias = Clampf(biasTarget, st_.bias - biasStep, st_.bias + biasStep);
+    // Slew clutch engagement, but release immediately if carrying the old
+    // torque would drive the split past zero or assist the faster wheel.
+    const float step = params_.biasRateLimit * dt;
+    const float limit = std::min(demand, lock * std::fabs(T_axle));
+    const float bias = Clampf(target, st_.bias - step, st_.bias + step);
+    st_.bias = freeTorque > 0.f ? Clampf(bias, -limit, 0.f) : Clampf(bias, 0.f, limit);
+    st_.delta = Clampf((freeTorque + st_.bias) / effective, -params_.deltaMax, params_.deltaMax);
 
-    // Split dynamics: the bias torque spins the faster wheel up, the tire
-    // reaction difference (in the unsaturated regime) restores it, and the
-    // damper bounds it under full spin-up where the reaction difference
-    // vanishes (both tires saturated). 2*Iw is the two-wheel inertia about
-    // the split degree of freedom. deltaMax is the clutch slip limit: the
-    // split cannot outrun the case command.
-    const float iw = std::max(in.wheelInertia, 1e-3f);
-    const float accelSplit =
-        (st_.bias - in.fxTorqueDiff) / (2.f * iw) - params_.deltaDamping * st_.delta;
-    st_.delta = Clampf(st_.delta + accelSplit * std::max(in.dt, 1e-5f), -params_.deltaMax,
-                       params_.deltaMax);
 
-    const float halfBias = st_.bias * 0.5f;
-    out.driveL = (T_axle * 0.5f + halfBias) / r;
-    out.driveR = (T_axle * 0.5f - halfBias) / r;
-    return out;
 }
 
 // --- Suspension ------------------------------------------------------------
@@ -525,18 +515,21 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
                       float trackWidth, const std::array<Vec3, 4>& hardpoints, float camber[4],
                       float dt) {
     const Vec3 up = frame.up;
+    BodyHandle support[4]{};
 
     for (int i = 0; i < 4; ++i) {
         // Static toe (front toeF, rear toeR) rotates the wheel frame around
         // the body up axis. Steer itself is applied by the orchestrator so
         // the ESC-corrected angle reaches the tire model.
-        const float toe = IsFront(i) ? params_.toeF : params_.toeR;
+        // Positive toe-in points both wheels toward the vehicle centreline.
+        const float toe = -kSideSign[i] *
+                          (IsFront(i) ? params_.toeF : params_.toeR);
         Vec3 wheelForward = frame.forward;
-        Vec3 wheelRight = frame.right;
+        Vec3 wheelRight = frame.left;
         if (toe != 0.f) {
             const Quat toeQ = Quat::FromAxisAngle(up, toe);
             wheelForward = Rotate(toeQ, frame.forward);
-            wheelRight = Rotate(toeQ, frame.right);
+            wheelRight = Rotate(toeQ, frame.left);
         }
 
         const float k = IsFront(i) ? params_.springKf : params_.springKr;
@@ -554,7 +547,7 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
         WheelContact contact;
         bool found = false;
         for (int s = 0; s < 2; ++s) {
-            const float offset = params_.wheelProbeHalfWidth * (s == 0 ? 1.f : -1.f);
+            const float offset = params_.wheelProbeHalfWidth * kSideSign[i] * (s == 0 ? 1.f : -1.f);
             const WheelContact probe = frame.world->ProbeWheel(
                 probeCenter + wheelRight * offset, wheelRadius, chassis);
             // 只认"从下往上顶"的面：墙、护栏的侧面不是地面（boxes 也会被探针
@@ -563,6 +556,10 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
             if (!found || probe.depth > contact.depth) {
                 contact = probe;
                 found = true;
+            } else if (probe.depth == contact.depth && probe.body == contact.body &&
+                       probe.userData == contact.userData) {
+                // Equal support on one flat surface acts at the tread centre.
+                contact.point = (contact.point + probe.point) * 0.5f;
             }
         }
 
@@ -588,6 +585,7 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
             corner.contactPoint = contact.point;
             corner.contactNormal = contact.normal;
             corner.load = normalForce;
+            support[i] = contact.body;
             corner.surface = SurfaceFromTag(contact.userData);
             corner.contactVelocity =
                 frame.world->GetVelocityAtPoint(chassis, corner.contactPoint).value_or(Vec3{});
@@ -634,24 +632,33 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
     const auto barCompression = [&](int i) {
         return st_.corner[i].grounded ? st_.corner[i].compression : 0.f;
     };
-    const float arbF = params_.kArbF * (barCompression(kFrontLeft) - barCompression(kFrontRight));
-    st_.corner[kFrontLeft].load -= arbF;
-    st_.corner[kFrontRight].load += arbF;
-    const float arbR = params_.kArbR * (barCompression(kRearLeft) - barCompression(kRearRight));
-    st_.corner[kRearLeft].load -= arbR;
-    st_.corner[kRearRight].load += arbR;
-    for (int i = 0; i < 4; ++i) st_.corner[i].load = std::max(0.f, st_.corner[i].load);
+    for (int i : {0, 2}) {
+        auto& a = st_.corner[i];
+        auto& b = st_.corner[i + 1];
+        if (!a.grounded || !b.grounded) continue;
+        const float k = IsFront(i) ? params_.kArbF : params_.kArbR;
+        const float transfer = Clampf(k * (a.compression - b.compression), -a.load, b.load);
+        for (int j : {i, i + 1}) {
+            auto& c = st_.corner[j];
+            const float df = j == i ? transfer : -transfer;
+            c.load += df;
+            (void)frame.world->ApplyForce(chassis, up * df, c.contactPoint);
+            if (support[j] != kInvalidBody && support[j] != chassis)
+                (void)frame.world->ApplyForce(support[j], up * -df, c.contactPoint);
+        }
+    }
 
     // Simplified camber: static negative camber plus body roll claw-back,
     // per axle.
-    const float rollF = (barCompression(kFrontLeft) - barCompression(kFrontRight)) / trackWidth;
-    const float rollR = (barCompression(kRearLeft) - barCompression(kRearRight)) / trackWidth;
+    const float rollF = (barCompression(kFrontMinusX) - barCompression(kFrontPlusX)) / trackWidth;
+    const float rollR = (barCompression(kRearMinusX) - barCompression(kRearPlusX)) / trackWidth;
     const float camberShiftF = (params_.camberGainF - 1.f) * rollF;
     const float camberShiftR = (params_.camberGainR - 1.f) * rollR;
-    camber[0] = params_.camberStaticF + camberShiftF;
-    camber[1] = -params_.camberStaticF + camberShiftF;
-    camber[2] = params_.camberStaticR + camberShiftR;
-    camber[3] = -params_.camberStaticR + camberShiftR;
+    // fy = -camberCoef * Fz * lean along +X. Negative static camber
+    // gives inward thrust. Roll contributes a common world-space tilt.
+    for (int i = 0; i < 4; ++i)
+        camber[i] = kSideSign[i] * (IsFront(i) ? params_.camberStaticF : params_.camberStaticR)
+                    + (IsFront(i) ? camberShiftF : camberShiftR);
 }
 
 void Suspension::Reset() { st_ = State{}; }
@@ -712,13 +719,12 @@ AeroKit::Output AeroKit::Compute(const CarFrame& frame, WingMode wingMode, bool 
     // Directional stability: body slip beta (along +X = geometric left) and
     // yaw rate feed the aero side force / yaw moment derivatives. The terms
     // scale with q ~ v^2, so they vanish at standstill — no extra gate.
-    const float vLat = Dot(frame.velocity, frame.right);
-    const float beta = std::atan2(vLat, std::max(std::fabs(frame.forwardSpeed), 3.f));
+    const float beta = BodySlipBeta(frame);
     const float yawRate = Dot(frame.angularVelocity, frame.up);
     const float qSide = dyn * params_.sideArea;
-    const Vec3 sideForce = frame.right * (-qSide * params_.aeroClBeta * beta);
+    const Vec3 sideForce = frame.left * (-qSide * params_.aeroClBeta * beta);
     const float yawMag = -qSide * params_.aeroRefLength *
-                         (params_.aeroCnBeta * beta + params_.aeroCnR * yawRate);
+                         (-params_.aeroCnBeta * beta + params_.aeroCnR * yawRate);
 
     Output out;
     out.frontDF = st_.frontDownforce;
@@ -744,20 +750,17 @@ DriverAssistance::Output DriverAssistance::Step(const CarInput& intent, const Ca
     out.throttle = intent.throttle;
     out.steer = steerAngle;
     out.rearBrakeScale = 1.f;
-    out.tcDriveCap = 3.4e38f;
+    (void)rearLoad;
 
     // TCS: throttle cut on driven-wheel slip (previous substep's spin state).
     if (params_.tcLevel != AssistLevel::Off) {
-        const float slip = std::max(wheels[kRearLeft].slipRatio, wheels[kRearRight].slipRatio);
+        const float direction = intent.reverse ? -1.f : 1.f;
+        const float slip = std::max(direction * wheels[kRearMinusX].slipRatio,
+                                    direction * wheels[kRearPlusX].slipRatio);
         const float thresh =
             (params_.tcLevel == AssistLevel::Full) ? params_.tcThreshFull : params_.tcThreshSport;
         const float cut = Clampf((slip - thresh) * params_.tcCutGain, 0.f, 0.94f);
         out.throttle *= (1.f - cut);
-        // TC feed-forward traction budget for the driven axle.
-        const float reserve = (params_.tcLevel == AssistLevel::Full)
-                                  ? params_.tcBudgetReserveFull
-                                  : params_.tcBudgetReserveSport;
-        out.tcDriveCap = rearLoad * p.rearTire.D0 * reserve;
     }
 
     // ABS: release brake pressure per wheel on lock-up.
@@ -780,7 +783,7 @@ DriverAssistance::Output DriverAssistance::Step(const CarInput& intent, const Ca
                                                        : p.rearTire.PeakSlipRatio());
             // band = 距锁死还剩多少滑移率；thresh 已越过锁死（不可能）时不泄压。
             const float band = 1.f - thresh;
-            const float excess = -wheels[i].slipRatio - thresh;
+            const float excess = (frame.forwardSpeed < 0.f ? 1.f : -1.f) * wheels[i].slipRatio - thresh;
             const float release =
                 (excess > 0.f && band > 0.f)
                     ? Clampf(excess / band, 0.f, 1.f) * params_.absMaxRelease
@@ -801,11 +804,7 @@ DriverAssistance::Output DriverAssistance::Step(const CarInput& intent, const Ca
     // yaw damping + lateral damping (the big counter-steer is the controls').
     st_.escStrength = 0.f;
     if (params_.escLevel != AssistLevel::Off && !intent.handbrake && frame.speed > 5.f) {
-        // Geometric right is -X = -frame.right (the frame's +X is geometric
-        // left); reuse the already-rotated axis instead of another Rotate.
-        const Vec3 geoRight = -frame.right;
-        const float beta = std::atan2(Dot(frame.velocity, geoRight),
-                                      std::max(std::fabs(frame.forwardSpeed), 3.f));
+        const float beta = BodySlipBeta(frame);
         const float yawRate = Dot(frame.angularVelocity, frame.up);
         const float yawRef = frame.forwardSpeed * std::tan(steerAngle) / p.wheelbase;
         const float excess = yawRate - yawRef;
@@ -816,18 +815,17 @@ DriverAssistance::Output DriverAssistance::Step(const CarInput& intent, const Ca
             std::fabs(beta) > (full ? params_.escBetaDeepFull : params_.escBetaDeepSport);
         if (oversteer) {
             st_.escStrength = strength;
-            out.steer = Clampf(steerAngle + Clampf(beta * 0.55f + excess * 0.4f, -0.2f, 0.2f) *
-                                                   strength,
-                               -2.f, 2.f);
+            const float limit = SteerEnvelopeDeg(p, frame.speed) * kDegToRad;
+            const float correction = Clampf(Correction(beta, excess, 0.55f, 0.4f),
+                                            -limit, limit);
+            out.steer = Clampf(steerAngle + correction * strength, -limit, limit);
             // Yaw damping about +Y (a right turn is negative yaw).
             const float iz = p.mass * 1.6f;
-            out.yawTorque = Vec3{0.f,
-                                 -iz * (params_.escYawFull * excess + params_.escYawSport * beta) *
-                                     strength,
-                                 0.f};
+            out.yawTorque = frame.up * (iz * strength * Correction(
+                beta, excess, params_.escYawSport, params_.escYawFull));
             // Lateral damping kills the sideways velocity component.
             out.lateralForce =
-                geoRight * (-params_.escLateral * p.mass * Dot(frame.velocity, geoRight) * strength);
+                frame.left * (-params_.escLateral * p.mass * Dot(frame.velocity, frame.left) * strength);
         }
     }
     return out;
@@ -857,12 +855,8 @@ DriverControls::Output DriverControls::Process(const CarInput& raw, const CarFra
     // on genuine oversteer (balanced cornering runs a small body slip angle).
     if (params_.steerLevel != AssistLevel::Off && frame.speed > params_.counterSteerMinSpeed &&
         !raw.handbrake) {
-        // Geometric right is -X = -frame.right (the frame's +X is geometric
-        // left); reuse the already-rotated axis instead of another Rotate.
-        const Vec3 geoRight = -frame.right;
-        const float vRight = Dot(frame.velocity, geoRight);
-        const float beta = std::atan2(vRight, std::max(std::fabs(frame.forwardSpeed), 3.f));
-        const float yawRate = frame.angularVelocity.y;
+        const float beta = BodySlipBeta(frame);
+        const float yawRate = Dot(frame.angularVelocity, frame.up);
         const float yawRef = frame.forwardSpeed * std::tan(st_.steerAngle) / p.wheelbase;
         const float excess = yawRate - yawRef;
         const bool oversteer =
@@ -872,11 +866,13 @@ DriverControls::Output DriverControls::Process(const CarInput& raw, const CarFra
             const bool full = params_.steerLevel == AssistLevel::Full;
             const float maxCorr =
                 (full ? params_.counterSteerMaxFull : params_.counterSteerMaxSport) * steerRange;
-            const float demand = beta / params_.counterSteerBetaNorm +
-                                 excess / params_.counterSteerExcessNorm;
-            steerTarget -= Clampf(demand, -1.f, 1.f) * maxCorr;
+            const float demand = Correction(beta, excess, 1.f / params_.counterSteerBetaNorm,
+                                            1.f / params_.counterSteerExcessNorm);
+            steerTarget += Clampf(demand, -1.f, 1.f) * maxCorr;
         }
     }
+
+    steerTarget = Clampf(steerTarget, -steerRange, steerRange);
 
     // A reversal spends only the time to centre at the release rate.
     // Use the remainder for wind-up, even when both happen in one tick.
@@ -899,8 +895,11 @@ DriverControls::Output DriverControls::Process(const CarInput& raw, const CarFra
     if (st_.steerAngle < steerTarget) st_.steerAngle = std::min(st_.steerAngle + steerRate, steerTarget);
     else st_.steerAngle = std::max(st_.steerAngle - steerRate, steerTarget);
 
+    // A lift should clear engine demand promptly during the brake transition.
+    const float gasRate = raw.throttle < st_.throttleSmooth
+        ? std::max(params_.throttleRate, params_.brakeRate) : params_.throttleRate;
     st_.throttleSmooth += (raw.throttle - st_.throttleSmooth) *
-                          std::min(1.f, params_.throttleRate * frame.dt);
+                          std::min(1.f, gasRate * frame.dt);
     st_.brakeSmooth += (raw.brake - st_.brakeSmooth) *
                        std::min(1.f, params_.brakeRate * frame.dt);
 
@@ -942,7 +941,7 @@ constexpr float kStaticSuspension = 0.112f;
 // the wheel mesh keeps the physics radius (0.33 m) and rides the suspension.
 constexpr float kBodyScale = 3.6f / 3.088f;
 
-// The source asset's left/right naming mirrors our +X=right convention, so
+// The source asset names are independent of the +X left convention, so
 // anchors are referenced by position: (xSign, zSign) -> physics wheel index.
 struct WheelDraw {
     int wheelIndex;
@@ -950,10 +949,10 @@ struct WheelDraw {
 };
 
 const WheelDraw kWheelDraws[4] = {
-    {kFrontLeft, -0.705f * kBodyScale, 1.544f * kBodyScale},   // x<0, z>0
-    {kFrontRight, 0.705f * kBodyScale, 1.544f * kBodyScale},   // x>0, z>0
-    {kRearLeft, -0.705f * kBodyScale, -1.544f * kBodyScale},   // x<0, z<0
-    {kRearRight, 0.705f * kBodyScale, -1.544f * kBodyScale},   // x>0, z<0
+    {kFrontMinusX, -0.705f * kBodyScale, 1.544f * kBodyScale},   // x<0, z>0
+    {kFrontPlusX, 0.705f * kBodyScale, 1.544f * kBodyScale},   // x>0, z>0
+    {kRearMinusX, -0.705f * kBodyScale, -1.544f * kBodyScale},   // x<0, z<0
+    {kRearPlusX, 0.705f * kBodyScale, -1.544f * kBodyScale},   // x>0, z<0
 };
 
 // Lazily-built GPU meshes shared by every car (body + one wheel drawn 4x).
@@ -1119,15 +1118,13 @@ void Vehicle::Spawn(IPhysicsWorld& world, const Transform& pose, const VehiclePa
     // Hardpoints: front axle at +wheelbase/2, rear at -wheelbase/2 (local +Z forward).
     const float halfWb = params.wheelbase * 0.5f;
     const float halfTrack = params.trackWidth * 0.5f;
-    hardpoints_[kFrontLeft] = {-halfTrack, 0.f, halfWb};
-    hardpoints_[kFrontRight] = {halfTrack, 0.f, halfWb};
-    hardpoints_[kRearLeft] = {-halfTrack, 0.f, -halfWb};
-    hardpoints_[kRearRight] = {halfTrack, 0.f, -halfWb};
+    for (int i = 0; i < 4; ++i)
+        hardpoints_[i] = {kSideSign[i] * halfTrack, 0.f, IsFront(i) ? halfWb : -halfWb};
 
-    tires_[kFrontLeft] = TireModel(params.frontTire);
-    tires_[kFrontRight] = TireModel(params.frontTire);
-    tires_[kRearLeft] = TireModel(params.rearTire);
-    tires_[kRearRight] = TireModel(params.rearTire);
+    tires_[kFrontMinusX] = TireModel(params.frontTire);
+    tires_[kFrontPlusX] = TireModel(params.frontTire);
+    tires_[kRearMinusX] = TireModel(params.rearTire);
+    tires_[kRearPlusX] = TireModel(params.rearTire);
 
     // Component assembly.
     engine_.Init(params.engine);
@@ -1158,6 +1155,12 @@ void Vehicle::Reset(const Transform& pose) {
     (void)world_->SetTransform(chassis_, pose);
     (void)world_->SetLinearVelocity(chassis_, Vec3{});
     (void)world_->SetAngularVelocity(chassis_, Vec3{});
+    state_ = VehicleState{};
+    state_.transform = pose;
+    brakePerWheel_ = {};
+    rearAxleDrive_ = 0.f;
+    wingTogglePrev_ = false;
+    wheelSpinAngle_ = 0.f;
     for (int i = 0; i < 4; ++i) {
         state_.wheels[i].wear = 0.f;
         state_.wheels[i].temperature = 70.f;
@@ -1259,7 +1262,7 @@ CarFrame Vehicle::FetchFrame(float dt) const {
     frame.speed = Length(frame.velocity);
     frame.forward = TransformDirection(frame.chassis, Vec3{0.f, 0.f, 1.f});
     frame.forwardSpeed = Dot(frame.velocity, frame.forward);
-    frame.right = TransformDirection(frame.chassis, Vec3{1.f, 0.f, 0.f});
+    frame.left = TransformDirection(frame.chassis, Vec3{1.f, 0.f, 0.f});
     frame.up = TransformDirection(frame.chassis, Vec3{0.f, 1.f, 0.f});
     frame.angularVelocity = snap.angularVelocity;
     return frame;
@@ -1294,11 +1297,14 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
     float camber[4];
     susp_.Step(frame, chassis_, params_.wheelRadius, params_.trackWidth, hardpoints_, camber, dt);
     const Suspension::State& susp = susp_.StateRef();
-    const float rearLoad = susp.corner[kRearLeft].load + susp.corner[kRearRight].load;
+    const float rearLoad = susp.corner[kRearMinusX].load + susp.corner[kRearPlusX].load;
 
     // --- 3. Driver assistance: TCS / ESC / ABS -----------------------------
+    CarInput pedals = input;
+    pedals.throttle = ctrl.throttle;
+    pedals.brake = ctrl.brake;
     const DriverAssistance::Output aid =
-        assists_.Step(input, frame, ctrl.steer, state_.wheels, rearLoad, params_, dt);
+        assists_.Step(pedals, frame, ctrl.steer, state_.wheels, rearLoad, params_, dt);
 
     // --- 4. Powertrain: crank dynamics -> torque, gearbox drive/brake split --
     // The engine integrates its own crank speed against the driveline load
@@ -1319,14 +1325,24 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
     ers.speed = frame.speed;
     ers.overtake = input.overtake;
     ers.dt = dt;
-    ers_.Step(ers);
-    const float ersPower = ers_.StateRef().power;
+
     const int gearPre = gearbox_.StateRef().gear;
     const float ratioPre = params_.gearbox.gearRatios[static_cast<size_t>(std::max(0, gearPre - 1))];
     const float totalRatioPre = ratioPre * params_.gearbox.finalDrive;
 
     const bool clutchOpen =
         gearPre != 0 && std::fabs(frame.forwardSpeed) < 1.f && ctrl.throttle < 0.05f;
+
+    const float omega = engine_.StateRef().omega;
+    // Limit generator torque to the rear brake request. Blend it out
+    // of the hydraulic pressure so pedal feel survives a full battery.
+    const float rearRequest = ctrl.brake * params_.gearbox.brakeForceMax * 0.4f *
+                              aid.rearBrakeScale;
+    const float absScale = std::min(aid.absBrakeScale[2], aid.absBrakeScale[3]);
+    if (!clutchOpen && gearPre > 0 && omega > 6.f && rearLoad > 0.f)
+        ers.regenLimitW = rearRequest * absScale * params_.wheelRadius * omega / totalRatioPre;
+    ers_.Step(ers);
+    const float ersPower = ers_.StateRef().power;
 
     // Gearbox shift reference: the rigid-lock-matched rpm (crank slaved to
     // wheel speed), so a free-revving crank (launch, clutch slip) cannot
@@ -1349,7 +1365,7 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
     const Engine::StepOutput eng = engine_.Step(ein);
 
     const Transmission::Output gb =
-        gearbox_.Compute(input, clutchOpen ? 0.f : eng.crankTorque, matchedRpm, frame.speed,
+        gearbox_.Compute(pedals, clutchOpen ? 0.f : eng.crankTorque, matchedRpm, frame.speed,
                          frame.forwardSpeed, params_.wheelRadius, aid.rearBrakeScale, dt);
 
     // Rigid driveline: a gear change rescales the crank speed to the new
@@ -1425,7 +1441,7 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
         Vec3 wheelRight = c.wheelRight;
         if (IsFront(i)) {
             const float frontRoll =
-                (susp.corner[kFrontLeft].compression - susp.corner[kFrontRight].compression) /
+                (susp.corner[kFrontMinusX].compression - susp.corner[kFrontPlusX].compression) /
                 params_.trackWidth;
             const Quat steerQ =
                 Quat::FromAxisAngle(frame.up, aid.steer + params_.suspension.rollSteerF * frontRoll);
@@ -1448,6 +1464,14 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
             contactSpeedLong > slipDenom) {
             brakeForce *= aid.absBrakeScale[i];
         }
+
+        if (!IsFront(i)) {
+            if (ersPower < 0.f)
+                brakeForce = std::max(0.f, brakeForce + 0.5f * ersPower * totalRatioPre /
+                                                   (omega * params_.wheelRadius));
+            if (ctrl.handbrake) brakeForce += 0.325f * params_.gearbox.brakeForceMax;
+        }
+        brakePerWheel_[i] = brakeForce;
 
         // 滚阻：轮端力矩，地面表现 Fx ≈ Crr·Fz（assets/cars 的 rolling_resistance）。
         // 走**独立实参** rollResistForce，不并进 brakeForce：brakeForce 是"驾驶员在
@@ -1477,8 +1501,10 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
         // reaction (drivelineLoad_) exactly like the spool baseline; the
         // Differential only reshapes the spin commands, never the brakes.
         const bool slaved = !IsFront(i) && !clutchOpen;
-        const float wheelOmega = (i == kRearLeft) ? caseOmega + deltaPrev : caseOmega - deltaPrev;
+        const float wheelOmega = (i == kRearMinusX) ? caseOmega + deltaPrev : caseOmega - deltaPrev;
         const float trail = IsFront(i) ? params_.suspension.casterTrailF : 0.f;
+        const float temperature = state_.wheels[i].temperature;
+        surfaceGrip *= 1.f - 0.003f * std::max(0.f, temperature - 110.f);
         const TireModel::Output tire =
             tires_[i].Compute(c.load * surfaceGrip, c.contactVelocity, wheelForward, wheelRight,
                               0.f, brakeForce, dt, camber[i], slaved, wheelOmega, trail,
@@ -1498,17 +1524,23 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
         // sum on purpose: the crank has to supply that torque too, exactly as
         // it does for the pads (AP-01 — one resistance path, not two).
         if (!IsFront(i) && !clutchOpen) {
-            const float fxAlong = Dot(tire.force, frame.forward);
+            const float fxAlong = Dot(tire.force, wheelForward);
             rearFx += fxAlong;
-            if (i == kRearLeft) rearFxL = fxAlong;
+            if (i == kRearMinusX) rearFxL = fxAlong;
             else rearFxR = fxAlong;
             rearBrake += brakeForce + rollResist;
         }
 
         // Tire temperature: heats with slip work, cools with speed.
-        const float slipHeat = std::fabs(tire.slipMagnitude) * c.load * 1.6e-5f;
-        state_.wheels[i].temperature += slipHeat * dt * 60.f;
-        state_.wheels[i].temperature -= (state_.wheels[i].temperature - 65.f) * 0.35f * dt;
+        // Effective tread layer (~1.5 kg at 1.6 kJ/kg/K), 50% heat partition.
+        const float vx = Dot(c.contactVelocity, wheelForward);
+        const float vy = Dot(c.contactVelocity, wheelRight);
+        const float slipSpeed = tire.slipRatio * std::max(std::fabs(vx),
+            IsFront(i) ? params_.frontTire.slipDenomFloor : params_.rearTire.slipDenomFloor);
+        const float watts = std::max(0.f, Dot(tire.force, wheelForward) * slipSpeed -
+                                          Dot(tire.force, wheelRight) * vy);
+        const float cooling = (30.f + 1.5f * frame.speed) * (temperature - 65.f);
+        state_.wheels[i].temperature += (0.5f * watts - cooling) * dt / 2400.f;
         state_.wheels[i].temperature = Clampf(state_.wheels[i].temperature, 40.f, 160.f);
     }
 
@@ -1528,11 +1560,11 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
         din.dt = dt;
         din.fxTorqueDiff = (rearFxL - rearFxR) * params_.wheelRadius;
         din.wheelInertia = params_.rearTire.wheelInertia;
-        (void)diff_.Step(din);
+        diff_.Step(din);
     }
 
     // Driveline load reflected to the crank for the next engine step.
-    drivelineLoad_ = clutchOpen ? 0.f : (rearFx + rearBrake) * params_.wheelRadius / totalRatioNow;
+    drivelineLoad_ = clutchOpen ? 0.f : ((reverse ? -rearFx : rearFx) + rearBrake) * params_.wheelRadius / totalRatioNow;
 
     // Runoff drag: grass / gravel bleed speed hard.
     if ((grassWheels > 0 || gravelWheels > 0) && frame.speed > 0.3f) {
@@ -1570,20 +1602,20 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
     wheelSpinAngle_ += (frame.forwardSpeed / params_.wheelRadius) * dt;
 }
 
-void Vehicle::ProcessContacts(const std::vector<ContactEvent>& contacts, float) {
+void Vehicle::ProcessContacts(const std::vector<ContactEvent>& contacts, float dt) {
     for (const ContactEvent& event : contacts) {
         if (event.bodyA == chassis_ || event.bodyB == chassis_) {
-            UpdateDamageFromContact(event);
+            UpdateDamageFromContact(event, dt);
         }
     }
 }
 
-void Vehicle::UpdateDamageFromContact(const ContactEvent& event) {
+void Vehicle::UpdateDamageFromContact(const ContactEvent& event, float dt) {
     if (!world_ || !params_.damageEnabled) return;
     const Transform transform = world_->GetTransform(chassis_).value_or(Transform{});
 
     // Map the world contact point into chassis-local space and pick the part
-    // whose region contains it. Local axes: +X right, +Y up, +Z forward.
+    // whose region contains it. Local axes: +X left, +Y up, +Z forward.
     const Vec3 local = RotateInv(transform.rotation, event.worldPoint - transform.position);
 
     // Closing-speed damage. Crash energy scales with v^2; scrapes stay harmless.
@@ -1608,7 +1640,7 @@ void Vehicle::UpdateDamageFromContact(const ContactEvent& event) {
         else part = CarPart::Floor;
     }
 
-    const float damage = speed01 * speed01 * (wallHit ? 0.70f : 0.55f);
+    const float damage = (dt * 240.f) * speed01 * speed01 * (wallHit ? 0.70f : 0.55f);
     aero_.ApplyDamage(part, damage);
 
     // Side impacts may also clip the floor edge.

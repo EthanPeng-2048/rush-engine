@@ -17,6 +17,7 @@ module rush.engine.core;
 namespace apex {
 
 namespace {
+#include "LegacySides.h"
 
 // v4 模型的 blob 版本。P2 把标线从"比例点 + 两个魔法参数"换成要素表
 // （corridor / u0 / u1 / 横向范围 / 材质），字段布局变了，所以序列化升到 5：
@@ -214,7 +215,8 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
             for (const ProfileKey& key : c.profile) {
                 profU.push_back(key.u);
                 float packed[kProfileParamCount];
-                std::memcpy(packed, &key.params, sizeof(packed));
+                const auto stored = LegacySides(key.params);
+                std::memcpy(packed, &stored, sizeof(packed));
                 profP.insert(profP.end(), packed, packed + kProfileParamCount);
             }
             kvrec::KeyValueRecord rec;
@@ -236,7 +238,7 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
                 zs.reserve(c.zones.size());
                 ze.reserve(c.zones.size());
                 for (const Zone& z : c.zones) {
-                    kind.push_back(static_cast<std::uint32_t>(z.kind));
+                    kind.push_back(static_cast<std::uint32_t>(LegacySides(z.kind)));
                     zoneMaterials.push_back(static_cast<std::uint32_t>(z.material + 1));
                     zs.push_back(z.startFrac);
                     ze.push_back(z.endFrac);
@@ -261,7 +263,7 @@ bool SaveMapToFile(const std::string& path, const MapData& map) {
             corridor.push_back(static_cast<std::uint32_t>(w.corridor));
             u0.push_back(w.u0);
             u1.push_back(w.u1);
-            side.push_back(static_cast<std::uint32_t>(w.side));
+            side.push_back(static_cast<std::uint32_t>(LegacySides(w.side)));
             offset.push_back(w.offset);
             offsetEnd.push_back(w.offsetEnd);
             height.push_back(w.height);
@@ -510,6 +512,7 @@ MapData LoadMapFromFile(const std::string& path) {
                 ProfileKey key;
                 key.u = profU[k];
                 std::memcpy(&key.params, profP.data() + base, sizeof(ProfileParams));
+                key.params = LegacySides(key.params);
                 c.profile.push_back(key);
             }
             kvrec::KeyValueRecord zones;
@@ -534,7 +537,7 @@ MapData LoadMapFromFile(const std::string& path) {
                         std::fprintf(stderr, "map: invalid zone kind or range\n");
                         return MapData{};
                     }
-                    z.kind = static_cast<ZoneKind>(kind[k]);
+                    z.kind = LegacySides(static_cast<ZoneKind>(kind[k]));
                     if (z.kind == ZoneKind::RunoffLeft || z.kind == ZoneKind::RunoffRight) {
                         const auto id = U32At(zoneMaterials, k, 0);
                         if (!id || id > MaterialTable(map).size()) {
@@ -571,7 +574,7 @@ MapData LoadMapFromFile(const std::string& path) {
             w.corridor = static_cast<int>(U32At(corridor, k, 0));
             w.u0 = u0[k];
             w.u1 = k < u1.size() ? u1[k] : u0[k];
-            w.side = static_cast<WallSide>(U32At(side, k, 0));
+            w.side = LegacySides(static_cast<WallSide>(U32At(side, k, 0)));
             w.offset = k < offset.size() ? offset[k] : 0.f;
             // 旧文件没有这一列：offsetEnd = offset（常数护栏），行为不变。
             w.offsetEnd = k < offsetEnd.size() ? offsetEnd[k] : w.offset;

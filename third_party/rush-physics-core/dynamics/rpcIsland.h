@@ -56,7 +56,7 @@ struct rpcIsland
 	void Solve( );
 	void Add( rpcBody *body );
 	void Add( rpcContactConstraint *contact );
-	void Initialize( );
+	void Initialize( bool cached = false );
 
 	// Attach this island to pool slices and re-arm counts for a fresh step.
 	void Reset( std::span<rpcBody*> bodies, std::span<rpcVelocityState> velocities,

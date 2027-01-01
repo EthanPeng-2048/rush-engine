@@ -42,13 +42,18 @@ void ErsUnit::Step(const StepInput& in) {
         return;
     }
 
-    if (overtakeFitted_ && in.overtake && st_.charge > kDeployReserve &&
+    if (in.dt <= 0.f || params_.capacity <= 0.f) return;
+    if (in.brake <= kRegenBrake && overtakeFitted_ && in.overtake && st_.charge > kDeployReserve &&
         in.throttle > kDeployThrottle) {
-        st_.power = params_.deployPower * params_.overtakeMultiplier;
+        st_.power = std::min(params_.deployPower * params_.overtakeMultiplier,
+                             st_.charge * params_.capacity / in.dt);
         st_.deploying = true;
         st_.charge = std::max(0.f, st_.charge - st_.power * in.dt / params_.capacity);
     } else if (in.brake > kRegenBrake && in.speed > kRegenMinSpeed) {
-        const float regen = params_.regenPower * std::min(1.f, in.brake * 1.4f);
+        const float regen = std::min({params_.regenPower * std::min(1.f, in.brake * 1.4f),
+                                      std::max(0.f, in.regenLimitW),
+                                      (1.f - st_.charge) * params_.capacity / in.dt});
+        st_.power = -regen;
         st_.charge = std::min(1.f, st_.charge + regen * in.dt / params_.capacity);
     }
 }

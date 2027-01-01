@@ -19,10 +19,8 @@
 	friction / restitution / userData; the geometry always comes from the
 	triangles.
 
-	Orientation convention: every triangle normal is flipped to +y. This is a
-	GROUND surface by contract (roads, aprons, grass), not a general closed mesh,
-	so the outward side is known without relying on winding — winding is a render
-	concern (back-face culling) and collision must not depend on it.
+	Orientation follows triangle winding. Ground producers must supply
+	upward winding explicitly so roofs can use a downward normal.
 */
 //--------------------------------------------------------------------------------------------------
 
@@ -72,7 +70,7 @@ public:
 	struct Hit
 	{
 		rpcVec3 point;
-		rpcVec3 normal;   // the triangle's own normal (already flipped to +y)
+		rpcVec3 normal;   // the triangle's own normal (from source winding)
 		r32 separation;
 		i32 feature;   // stable feature id for warm starting
 	};

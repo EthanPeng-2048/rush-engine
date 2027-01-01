@@ -196,6 +196,7 @@ void rpcContactManager::FindNewContacts( )
 //--------------------------------------------------------------------------------------------------
 void rpcContactManager::RemoveContact( rpcContactConstraint *contact )
 {
+	contact->bodyA->m_scene->m_islandsValid = false;
 	rpcBody *A = contact->bodyA;
 	rpcBody *B = contact->bodyB;
 

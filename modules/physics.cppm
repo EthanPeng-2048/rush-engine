@@ -551,11 +551,6 @@ inline float TireShape(float By, float C, float E, float s) {
 class TireModel {
 public:
     struct Params {
-        // 纵向隐式求解用的**滑移刚度**（N per unit slip 的线性段斜率 / peak）。
-        // 力本身由曲线（By/C/E）给出，峰值位置也由曲线决定；这个数只定义
-        // "亚峰值区随滑移涨多快"，供隐式滑移解用。
-        float kStiff = 11.f;
-
         // 滑移率分母地板 [m/s]：低于它 κ 不再"真实"。旧值 2.0（7.2 km/h）让 ABS/TC
         // 在低速段拿到无意义的滑移；0.5 仍保数值，但已进入真的会走的速度区间
         // （docs/tyre-model-v2.md §3.2）。
@@ -565,9 +560,9 @@ public:
         // 三个数是 TireShape 的参数。这里只存车的数据，不存公式。
         //   peak(Fz) = D0*Fz0*(Fz/Fz0)^loadExp
         //   shape    = sin(C*atan(By*s - E*(By*s - atan(By*s)))),  s = tan(alpha)
-        float C = 1.35f;
+        float C = 1.45f;
         float By = 11.5f;
-        float E = 0.97f;
+        static constexpr float E = 0.f;
         float D0 = 1.60f;       // friction coefficient at reference load
         float Fz0 = 1840.f;     // reference vertical load (static corner) [N]
         float loadExp = 0.85f;  // 力的载荷指数；<1 => mu falls as load grows
@@ -593,7 +588,7 @@ public:
         // car into gentle oversteer.
         static Params Front() {
             Params p;
-            p.By = 18.f;
+            p.By = 14.f;
             p.D0 = 1.58f;
             p.loadExp = 0.87f;
             p.wheelInertia = 1.2f;
@@ -602,7 +597,7 @@ public:
         }
         static Params Rear() {
             Params p;
-            p.By = 20.f;
+            p.By = 15.f;
             p.D0 = 1.62f;
             p.loadExp = 0.83f;
             p.wheelInertia = 1.5f;
@@ -620,8 +615,7 @@ public:
         // 所以这个数**跟着曲线走**：改曲线参数，门限自动跟着改。
         //
         // 注意：这里的 s 是滑移的自变量本身（纵向是 κ、横向是 tanα），峰值位置
-        // 因此是 κ_peak 而不是 α_peak。E（曲率因子）不改变峰值**位置**的闭式解，
-        // 只改变峰后的形状；仓内横向 6.5–7.5° 的标定就是按这个闭式算的。
+        // 固定 E=0 才能用闭式解。
         float PeakSlipRatio() const { return std::tan(kPi / (2.f * C)) / By; }
     };
 
@@ -873,8 +867,8 @@ struct SuspensionParams {
     // Anti-roll bars: equal-and-opposite load correction from the axle's
     // compression difference (0 = no bar). Front/rear ratio tunes the roll
     // stiffness split = cornering balance.
-    float kArbF = 9000.f;             // N/m equivalent
-    float kArbR = 12000.f;
+    float kArbF = 6000.f;             // N/m equivalent
+    float kArbR = 5500.f;
 
     // Caster trail: front self-aligning torque = Fy * trail, applied as yaw
     // moment about the body up axis (rear wheels run trail = 0).
@@ -935,8 +929,6 @@ struct DriverAssistanceParams {
     float tcThreshFull = 0.115f;
     float tcThreshSport = 0.20f;
     float tcCutGain = 6.1f;
-    float tcBudgetReserveFull = 0.94f;   // traction budget for the driven axle
-    float tcBudgetReserveSport = 1.10f;
 
     // ABS
     //
@@ -1129,7 +1121,7 @@ struct CarFrame {
     IPhysicsWorld* world = nullptr;   // components may ApplyForce / Raycast
     Transform chassis;
     Vec3 velocity, angularVelocity;
-    Vec3 forward, right, up;   // +Z fwd, +X geometric-left, +Y up (vehicle frame)
+    Vec3 forward, left, up;   // +Z fwd, +X geometric-left, +Y up (vehicle frame)
     float speed = 0.f, forwardSpeed = 0.f;
     float dt = 0.f;
 };
@@ -1226,6 +1218,7 @@ public:
         float brake = 0.f;         // [0..1]
         float speed = 0.f;         // |v| [m/s]
         bool overtake = false;     // driver pressed the override
+        float regenLimitW = 0.f;  // available mechanical power
         float dt = 0.f;
     };
 
@@ -1294,12 +1287,10 @@ public:
         float fxTorqueDiff = 0.f;  // (FxL - FxR) * r: tire reaction diff [Nm]
         float wheelInertia = 0.f;  // per driven wheel [kg m^2]
     };
-    struct Output { float driveL = 0.f, driveR = 0.f; };  // wheel-end drive [N]
-
     void Init(const DifferentialParams& p) { params_ = p; st_ = State{}; }
     // Bias law (clamp to +/- lockFactor*|T_axle|, slew-limited) -> split,
     // then integrate the split state against tire reactions and damping.
-    Output Step(const Input& in);
+    void Step(const Input& in);
     const State& StateRef() const { return st_; }
     void Reset() { st_ = State{}; }
 
@@ -1383,7 +1374,6 @@ public:
         float throttle = 0.f;        // post-TC cut
         float steer = 0.f;           // post-ESC trim (rad)
         float rearBrakeScale = 1.f;  // ESC tail-brake reserve
-        float tcDriveCap = 3.4e38f;  // traction budget for the driven axle
         std::array<float, 4> absBrakeScale{1.f, 1.f, 1.f, 1.f};
         Vec3 yawTorque;              // ESC yaw damping (world)
         Vec3 lateralForce;           // ESC lateral damping (world)
@@ -1538,7 +1528,7 @@ public:
                            const Color& tint, CarPresentation view = {});
 
 private:
-    void UpdateDamageFromContact(const ContactEvent& event);
+    void UpdateDamageFromContact(const ContactEvent& event, float dt);
 
     // 车架快照（位姿 + 速度 + 三个轴）。`Update` / `UpdateUnshaped` 各造一次，
     // 只为了让"整形器要不要参与"成为唯一的分叉点。

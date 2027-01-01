@@ -250,6 +250,8 @@ public:
     Vec3 PositionAt(int corridorId, float distance) const;
     Vec3 ForwardAt(int corridorId, float distance) const;
     float CurvatureAt(int corridorId, float distance) const;
+    // Positive lateral is driver left. Keep speed planning on unsigned curvature.
+    float CurvatureSignedAt(int corridorId, float distance) const;
     float ProjectDistance(int corridorId, const Vec3& pos, float hint = -1.f) const;
     bool InZone(ZoneKind kind, float distance, int corridorId = 0) const;
     ProfileHit ProfileAt(int corridorId, float distance, float lateral) const;

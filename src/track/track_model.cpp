@@ -383,7 +383,7 @@ void Track::Resample(const MapData& map, float spacing) {
                 if (z.kind != ZoneKind::RunoffLeft && z.kind != ZoneKind::RunoffRight) continue;
                 if (s.distance >= z.startFrac * total && s.distance < z.endFrac * total &&
                     z.material >= 0 && static_cast<size_t>(z.material) < materials_.size())
-                    s.outerMaterial[z.kind == ZoneKind::RunoffLeft ? 0 : 1] = z.material;
+                    s.outerMaterial[z.kind == ZoneKind::RunoffLeft ? 1 : 0] = z.material;
             }
         }
         // ---- 6. 语义区：比例 → 弧长 ----
@@ -668,7 +668,7 @@ void Track::ExpandWalls(const MapData& map) {
         size_t firstSeg = 0, lastSeg = 0;
         if (!SegmentRangeFor(c, w.u0, w.u1, firstSeg, lastSeg)) continue;
         for (int side = 0; side < 2; ++side) {
-            const bool left = side == 0;
+            const bool left = side == 1;
             if (w.side == WallSide::Left && !left) continue;
             if (w.side == WallSide::Right && left) continue;
             WallStrip strip;
@@ -752,7 +752,7 @@ CrossProfile Track::BandsAt(int corridorId, float distance) const {
 float Track::EdgeLateralAt(int corridorId, float distance, bool left) const {
     const CrossProfile cp = BandsAt(corridorId, distance);
     if (!cp.valid) return 0.f;
-    return left ? cp.lateral[0] : cp.lateral[kBandBoundaryCount - 1];
+    return left ? cp.lateral[kBandBoundaryCount - 1] : cp.lateral[0];
 }
 
 void Track::FindSample(const TrackCorridor& c, float distance, size_t& index, float& t) const {
@@ -1158,6 +1158,21 @@ float Track::CurvatureAt(int corridorId, float distance) const {
     float t = 0.f;
     FindSample(c, distance, i, t);
     return c.samples[i].curvature;
+}
+
+float Track::CurvatureSignedAt(int corridorId, float distance) const {
+    const float magnitude = CurvatureAt(corridorId, distance);
+    if (magnitude == 0.f) return 0.f;
+    const auto& c = corridors_[static_cast<size_t>(corridorId)];
+    const size_t n = c.samples.size();
+    if (n < 3) return 0.f;
+    size_t i = 0;
+    float t = 0.f;
+    FindSample(c, distance, i, t);
+    const size_t prev = i ? i - 1 : (c.closed ? n - 1 : 0);
+    const size_t next = i + 1 < n ? i + 1 : (c.closed ? 0 : i);
+    const float turn = Cross(c.samples[prev].forward, c.samples[next].forward).y;
+    return turn == 0.f ? 0.f : std::copysign(magnitude, turn);
 }
 
 float Track::ProjectDistance(int corridorId, const Vec3& worldPos, float hint) const {

@@ -242,7 +242,7 @@ void rpcBody::RefreshFatAabb( )
 //--------------------------------------------------------------------------------------------------
 void rpcBody::ApplyLinearForce( const rpcVec3& force )
 {
-	m_force += force * m_mass;
+	m_force += force;  // newtons, like the moment arm below
 
 	SetToAwake( );
 }
@@ -250,7 +250,7 @@ void rpcBody::ApplyLinearForce( const rpcVec3& force )
 //--------------------------------------------------------------------------------------------------
 void rpcBody::ApplyForceAtWorldPoint( const rpcVec3& force, const rpcVec3& point )
 {
-	m_force += force * m_mass;
+	m_force += force;  // newtons, like the moment arm below
 	m_torque += rpcCross( point - m_worldCenter, force );
 
 	SetToAwake( );

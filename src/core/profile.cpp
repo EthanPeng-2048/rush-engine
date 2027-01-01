@@ -30,7 +30,7 @@ static_assert(sizeof(ProfileParams) == kProfileParamCount * sizeof(float),
 }  // namespace
 
 const std::vector<BandDef>& DefaultBands() {
-    // 顺序即契约（左外 → 右外）。默认把两侧缓冲当砂石，作者源用 bands.csv 覆盖。
+    // 顺序即契约（车手右外 → 左外）。默认把两侧缓冲当砂石，作者源用 bands.csv 覆盖。
     static const std::vector<BandDef> kDefault = {
         {BandKind::Runoff, 5},   // gravel
         {BandKind::Runoff, 5},
@@ -46,7 +46,7 @@ const std::vector<BandDef>& DefaultBands() {
 }
 
 int ProfileQuadBand(int quad) {
-    // 0..3 = 左侧四条带；4/5 = 沥青的左右两格；6..9 = 右侧四条带。
+    // 0..3 = 车手右侧四条带；4/5 = 沥青的左右两格；6..9 = 车手左侧四条带。
     if (quad < 4) return quad;
     if (quad < 6) return 4;
     return quad - 1;
@@ -58,25 +58,25 @@ CrossProfile EvaluateProfile(const ProfileParams& p, const std::vector<BandDef>&
     if (static_cast<int>(table.size()) != kBandCount) return out;
     for (int k = 0; k < kBandCount; ++k) out.material[k] = table[static_cast<size_t>(k)].material;
 
-    const float hwL = std::max(p.halfWidthL, 0.f);
     const float hwR = std::max(p.halfWidthR, 0.f);
+    const float hwL = std::max(p.halfWidthL, 0.f);
     const float lineW = std::max(p.lineWidth, 0.f);
     const float kerbW = std::max(p.kerbWidth, 0.f);
-    const float rInL = std::max(p.runoffInnerL, 0.f);
     const float rInR = std::max(p.runoffInnerR, 0.f);
-    const float rOutL = std::max(p.runoffOuterL, 0.f);
+    const float rInL = std::max(p.runoffInnerL, 0.f);
     const float rOutR = std::max(p.runoffOuterR, 0.f);
+    const float rOutL = std::max(p.runoffOuterL, 0.f);
     const float slope = std::tan(p.bankDeg * kDegToRad);
 
     // 沥青面：中线 0，向两侧按路拱下沉，再叠加倾角平面。
     auto asphaltDh = [&](float lat) {
-        const float hw = lat < 0.f ? hwL : hwR;
+        const float hw = lat < 0.f ? hwR : hwL;
         const float t = hw > 1e-6f ? Clampf(std::fabs(lat) / hw, 0.f, 1.f) : 0.f;
         return -p.camber * t - slope * lat;
     };
     // 平台（沥青 + 边线）在两侧边沿的横向斜率，边线与路缘沿它延伸。
-    const float gradL = (hwL > 1e-6f ? p.camber / hwL : 0.f) - slope;
-    const float gradR = (hwR > 1e-6f ? -p.camber / hwR : 0.f) - slope;
+    const float gradR = (hwR > 1e-6f ? p.camber / hwR : 0.f) - slope;
+    const float gradL = (hwL > 1e-6f ? -p.camber / hwL : 0.f) - slope;
 
     float& b0 = out.lateral[0];
     float& b1 = out.lateral[1];
@@ -91,22 +91,22 @@ CrossProfile EvaluateProfile(const ProfileParams& p, const std::vector<BandDef>&
     float& b10 = out.lateral[10];
 
     b5 = 0.f;
-    b4 = -hwL;
-    b6 = hwR;
+    b4 = -hwR;
+    b6 = hwL;
     b3 = b4 - lineW;
     b7 = b6 + lineW;
     b2 = b3 - kerbW;
     b8 = b7 + kerbW;
-    b1 = b2 - rInL;
-    b9 = b8 + rInR;
-    b0 = b1 - rOutL;
-    b10 = b9 + rOutR;
+    b1 = b2 - rInR;
+    b9 = b8 + rInL;
+    b0 = b1 - rOutR;
+    b10 = b9 + rOutL;
 
     out.dh[5] = asphaltDh(0.f);
     out.dh[4] = asphaltDh(b4);
     out.dh[6] = asphaltDh(b6);
-    out.dh[3] = out.dh[4] + gradL * (b3 - b4);
-    out.dh[7] = out.dh[6] + gradR * (b7 - b6);
+    out.dh[3] = out.dh[4] + gradR * (b3 - b4);
+    out.dh[7] = out.dh[6] + gradL * (b7 - b6);
     // 路缘石是"从边线外沿起一个小台阶"，不跟着平台坡度延伸：真赛道里它是一块
     // 独立的路肩，倾角变了它也跟着变高（v3 的 spawn 数据就是恒 +4 cm），跟着平台
     // 坡度走反而会在带倾角的地方把路缘拽下去几十厘米。
@@ -114,18 +114,18 @@ CrossProfile EvaluateProfile(const ProfileParams& p, const std::vector<BandDef>&
     out.dh[8] = out.dh[7] + p.kerbRise;
 
     // 缓冲带：每条带自己的落差（内段从路缘外沿起，外段接在后面）。
-    if (rInL > 1e-6f) {
-        out.dh[1] = out.dh[2] - p.runoffDropInL;
+    if (rInR > 1e-6f) {
+        out.dh[1] = out.dh[2] - p.runoffDropInR;
     } else {
         out.dh[1] = out.dh[2];
     }
-    out.dh[0] = rOutL > 1e-6f ? out.dh[1] - p.runoffDropOutL : out.dh[1];
-    if (rInR > 1e-6f) {
-        out.dh[9] = out.dh[8] - p.runoffDropInR;
+    out.dh[0] = rOutR > 1e-6f ? out.dh[1] - p.runoffDropOutR : out.dh[1];
+    if (rInL > 1e-6f) {
+        out.dh[9] = out.dh[8] - p.runoffDropInL;
     } else {
         out.dh[9] = out.dh[8];
     }
-    out.dh[10] = rOutR > 1e-6f ? out.dh[9] - p.runoffDropOutR : out.dh[9];
+    out.dh[10] = rOutL > 1e-6f ? out.dh[9] - p.runoffDropOutL : out.dh[9];
 
     // 边界必须横向非降（等宽 = 该带宽度为 0，合法；倒退 = 参数或代码算错了）。
     out.valid = true;

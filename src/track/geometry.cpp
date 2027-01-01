@@ -499,8 +499,8 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             continue;
         }
         const Material& mat = materials_[static_cast<size_t>(strip.material)];
-        const int edgeIndex = strip.left ? 0 : kBandBoundaryCount - 1;
-        const float sign = strip.left ? -1.f : 1.f;
+        const int edgeIndex = !strip.left ? 0 : kBandBoundaryCount - 1;
+        const float sign = !strip.left ? -1.f : 1.f;
         const bool packs = mat.id == "tyre_fence";
         const bool screened = packs || mat.id == "catch_fence";
         Vec3 lastPost{};
@@ -555,10 +555,10 @@ void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
             // 从右到左**发（而不是"从内到外"）：否则有一侧的顶面法线朝下，被背面
             // 剔除吃掉——真机症状就是"只有一道护栏看得到顶面"（实测朝下的顶面
             // 1304 个全在 lateral<0 那一侧，另一侧 0 个）。
-            const Vec3 ta = strip.left ? outA + top : inA + top;
-            const Vec3 tb = strip.left ? inA + top : outA + top;
-            const Vec3 tc = strip.left ? outB + top : inB + top;
-            const Vec3 td = strip.left ? inB + top : outB + top;
+            const Vec3 ta = !strip.left ? outA + top : inA + top;
+            const Vec3 tb = !strip.left ? inA + top : outA + top;
+            const Vec3 tc = !strip.left ? outB + top : inB + top;
+            const Vec3 td = !strip.left ? inB + top : outB + top;
             PushQuad(barriers, ta, tb, tc, td, kUp, color, 0.5f, 0.5f, 0.975f, 0.975f);
         }
     }

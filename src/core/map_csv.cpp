@@ -34,6 +34,7 @@ module rush.engine.core;
 namespace apex {
 
 namespace {
+#include "LegacySides.h"
 
 std::vector<std::string> SplitCsv(const std::string& line) {
     std::vector<std::string> out;
@@ -315,6 +316,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
             }
             std::memcpy(&params, raw, sizeof(params));
             inherited[corridorName] = params;
+            params = LegacySides(params);
             map.corridors[static_cast<size_t>(ci)].profile.push_back(key);
         }
         for (const Corridor& c : map.corridors) {
@@ -373,6 +375,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
             // 第 9 列可选：u1 处的偏移。护栏沿 u 从 offset 线性过渡到它——主直道
             // 的墙贴着赛道边、缓冲带却在墙外，靠这一列解耦。缺省 = offset（常数）。
             w.offsetEnd = f.size() > 8 ? std::stof(f[8]) : w.offset;
+            w.side = LegacySides(w.side);
             map.walls.push_back(w);
         }
     }
@@ -542,7 +545,7 @@ MapData LoadMapFromCsvDir(const std::string& dir) {
                 return MapData{};
             }
             Zone zone;
-            zone.kind = zk;
+            zone.kind = LegacySides(zk);
             if (zk == ZoneKind::RunoffLeft || zk == ZoneKind::RunoffRight) {
                 if (f.size() != 5 || (zone.material = matBuilder.IndexOf(f[4])) < 0) {
                     Fail("zones.csv: missing or unknown runoff material in " + line);

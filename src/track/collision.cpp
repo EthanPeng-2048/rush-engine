@@ -173,7 +173,9 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
             second.b = cell.corner[2];
             second.c = cell.corner[3];
             second.material = cell.material;
+            if (Cross(first.b - first.a, first.c - first.a).y < 0.f) std::swap(first.b, first.c);
             surface.triangles.push_back(first);
+            if (Cross(second.b - second.a, second.c - second.a).y < 0.f) std::swap(second.b, second.c);
             surface.triangles.push_back(second);
         }
         surfaceMeshTriangles_ = static_cast<int>(surface.triangles.size());
@@ -271,7 +273,9 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
                     t1.b = c;
                     t1.c = d;
                     t1.material = 0;
+                    if (Cross(t0.b - t0.a, t0.c - t0.a).y < 0.f) std::swap(t0.b, t0.c);
                     ground.triangles.push_back(t0);
+                    if (Cross(t1.b - t1.a, t1.c - t1.a).y < 0.f) std::swap(t1.b, t1.c);
                     ground.triangles.push_back(t1);
                     ++groundMeshQuads_;
                 }
@@ -293,8 +297,8 @@ void Track::BuildCollision(const MapData& map, IPhysicsWorld& world) {
         }
         const TrackCorridor& c = corridors_[static_cast<size_t>(ci)];
         const size_t n = c.samples.size();
-        const int edgeIndex = strip.left ? 0 : kBandBoundaryCount - 1;
-        const float sign = strip.left ? -1.f : 1.f;
+        const int edgeIndex = !strip.left ? 0 : kBandBoundaryCount - 1;
+        const float sign = !strip.left ? -1.f : 1.f;
         const Material& mat = materials_[static_cast<size_t>(strip.material)];
         for (size_t k = strip.firstSegment; k <= strip.lastSegment && k < n; ++k) {
             size_t j = k + 1;

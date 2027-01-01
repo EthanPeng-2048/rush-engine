@@ -441,6 +441,7 @@ private:
 	void ShutdownRayIndexes( );
 
 	friend class rpcBody;
+	friend class rpcContactManager;
 	friend void rpcSolveIslandTask( i32 index, void* arg );
 };
 

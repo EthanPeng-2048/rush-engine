@@ -139,6 +139,110 @@ int main(int argc, char** argv) {
     }
 
     int cars = 40;
+    // One newton is independent of mass. Sliding at 0.05 m/s must
+    // also remain awake past the sleep interval.
+    {
+        rpcScene scene(rpcSceneConfig(1.f / 240.f));
+        scene.SetGravity({0, 0, 0});
+        scene.SetAllowSleep(true);
+        auto cube = [&](float x, float kg) {
+            rpcBodyDef def;
+            def.position = {x, 0, 0};
+            def.bodyType = eDynamicBody;
+            def.allowSleep = true;
+            def.linearDamping = 0.f;
+            rpcBody* body = scene.CreateBody(def);
+            rpcTransform origin;
+            rpcIdentity(origin);
+            rpcBoxDef box;
+            box.Set(origin, {1, 1, 1});
+            box.SetDensity(kg);
+            body->AddBox(box);
+            return body;
+        };
+        auto* light = cube(0, 100);
+        auto* heavy = cube(10, 1000);
+        light->ApplyLinearForce({1, 0, 0});
+        heavy->ApplyForceAtWorldPoint({1, 0, 0}, {10, 0, 0});
+        scene.Step();
+        const float ratio = light->GetLinearVelocity().x / heavy->GetLinearVelocity().x;
+        if (!(std::fabs(ratio - 10.f) < 0.001f)) { std::puts("force units"); return 1; }
+        light->SetLinearVelocity({0.05f, 0, 0});
+        for (int i = 0; i < 480; ++i) scene.Step();
+        if (!light->IsAwake()) { std::puts("premature sleep"); return 1; }
+    }
+    {
+        rpcVec3 vertices[] = {{-1,0,-1}, {1,0,-1}, {0,0,1}};
+        rpcTriMeshDesc desc;
+        desc.vertices = vertices;
+        desc.triangleCount = 1;
+        rpcTriMesh mesh;
+        rpcRaycastData ray;
+        ray.Set({0,-1,0}, {0,1,0}, 2.f);
+        int material = 0;
+        if (!mesh.Build(desc) || !mesh.Raycast(&ray, &material) || !(ray.normal.y < 0.f)) {
+            std::puts("ceiling winding"); return 1;
+        }
+    }
+    {
+        rpcContactConstraintState cs{};
+        cs.contactCount = 1;
+        cs.indexA = 0;
+        cs.indexB = 1;
+        cs.mB = 1.f;
+        cs.normal = {0,1,0};
+        cs.tangentVectors[0] = {1,0,0};
+        cs.tangentVectors[1] = {0,0,1};
+        cs.friction = 0.5f;
+        rpcZero(cs.iA);
+        rpcZero(cs.iB);
+        auto& c = cs.contacts[0];
+        c.ra = c.rb = {0,0,0};
+        c.normalMass = c.tangentMass[0] = c.tangentMass[1] = 1.f;
+        rpcVelocityState velocities[2]{};
+        velocities[0].v = velocities[0].w = velocities[1].w = {0,0,0};
+        velocities[1].v = {5,-1,5};
+        rpcContactSolver solver{};
+        solver.m_contacts = &cs;
+        solver.m_contactCount = 1;
+        solver.m_velocities = velocities;
+        solver.m_enableFriction = true;
+        solver.Solve();
+        const float pt = std::hypot(c.tangentImpulse[0], c.tangentImpulse[1]);
+        if (!(pt > 0.f && pt <= cs.friction * c.normalImpulse + 1e-6f)) {
+            std::puts("diagonal friction"); return 1;
+        }
+    }
+    // A new body between collision passes must join the very next solve.
+    {
+        rpcScene scene(rpcSceneConfig(1.f / 240.f));
+        scene.SetContactRefreshSubsteps(8);
+        scene.SetStatsEnabled(true);
+        SpawnCar(scene, {0.f, 3.f, 0.f}, 0.f);
+        scene.Step();
+        auto* added = SpawnCar(scene, {10.f, 3.f, 0.f}, 0.f, {5.f, 0.f, 0.f});
+        scene.Step();
+        const bool joined = added->GetTransform().position.x > 10.f;
+        scene.RemoveBody(added);
+        for (int i = 0; i < 7; ++i) scene.Step();
+        auto* second = SpawnCar(scene, {10.f, 3.f, 0.f}, 0.f);
+        for (int i = 0; i < 8; ++i) scene.Step();
+        scene.RemoveBody(second);
+        scene.Step();
+        if (scene.GetStats().islands != 1) { std::puts("stale island after removal"); return 1; }
+        std::printf("cached topology updated: %d\n", joined);
+        if (!joined) return 1;
+    }
+    {
+        rpcScene scene(rpcSceneConfig(1.f / 240.f));
+        auto* car = SpawnCar(scene, {0.f, 3.f, 0.f}, 0.f);
+        car->SetLinearVelocity({NAN, 0.f, 0.f});
+        scene.Step();
+        if (!std::isfinite(car->GetLinearVelocity().x)) {
+            std::printf("nonfinite velocity escaped\n");
+            return 1;
+        }
+    }
     int seconds = 3;          // simulated seconds
     int hz = 480;
     float spawnSpread = 1.5f;  // cars spawn inside this radius -> instant pile

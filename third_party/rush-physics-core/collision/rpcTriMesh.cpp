@@ -252,10 +252,6 @@ bool rpcTriMesh::Build( const rpcTriMeshDesc& desc )
 		t.v[ 2 ] = src[ 2 ];
 		t.n = n / len;
 
-		// Ground-surface contract: the outside is up (see the header).
-		if ( t.n.y < r32( 0.0 ) )
-			t.n = -t.n;
-
 		t.d = rpcDot( t.n, t.v[ 0 ] );
 
 		i32 material = desc.triangleMaterial ? desc.triangleMaterial[ i ] : 0;

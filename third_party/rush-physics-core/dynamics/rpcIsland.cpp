@@ -33,6 +33,8 @@
 #include "rpcContact.h"
 
 #include <cstdlib>
+#include <cstdio>
+#include <cmath>
 
 //--------------------------------------------------------------------------------------------------
 // rpcIsland
@@ -56,17 +58,27 @@ bool VelocityClipsEnabled( )
 // solver's velocity write-back path.
 void ClampVelocity( rpcBody* body )
 {
-	if ( !VelocityClipsEnabled( ) )
-		return;
+	// Invalid state must never enter the solver, even in unclipped benchmarks.
+	const bool clip = VelocityClipsEnabled( );
 
 	const rpcVec3 v = body->GetLinearVelocity( );
 	const r32 v2 = rpcDot( v, v );
-	if ( v2 > RPC_MAX_LINEAR_VELOCITY * RPC_MAX_LINEAR_VELOCITY )
+	if ( !std::isfinite( v2 ) )
+	{
+		std::fprintf( stderr, "rpc: reset nonfinite Linear velocity\n" );
+		body->SetLinearVelocity( rpcVec3( 0, 0, 0 ) );
+	}
+	else if ( clip && v2 > RPC_MAX_LINEAR_VELOCITY * RPC_MAX_LINEAR_VELOCITY )
 		body->SetLinearVelocity( v * ( RPC_MAX_LINEAR_VELOCITY / std::sqrt( v2 ) ) );
 
 	const rpcVec3 w = body->GetAngularVelocity( );
 	const r32 w2 = rpcDot( w, w );
-	if ( w2 > RPC_MAX_ANGULAR_VELOCITY * RPC_MAX_ANGULAR_VELOCITY )
+	if ( !std::isfinite( w2 ) )
+	{
+		std::fprintf( stderr, "rpc: reset nonfinite Angular velocity\n" );
+		body->SetAngularVelocity( rpcVec3( 0, 0, 0 ) );
+	}
+	else if ( clip && w2 > RPC_MAX_ANGULAR_VELOCITY * RPC_MAX_ANGULAR_VELOCITY )
 		body->SetAngularVelocity( w * ( RPC_MAX_ANGULAR_VELOCITY / std::sqrt( w2 ) ) );
 }
 
@@ -103,7 +115,7 @@ void rpcIsland::Solve( )
 
 		if ( body->m_flags & rpcBody::eDynamic )
 		{
-			body->ApplyLinearForce( m_gravity * body->m_gravityScale );
+			body->ApplyLinearForce( m_gravity * (body->m_mass * body->m_gravityScale) );
 
 			// Calculate world space intertia tensor
 			rpcMat3 r = body->m_tx.rotation;
@@ -189,7 +201,7 @@ void rpcIsland::Solve( )
 			const r32 linTol = RPC_SLEEP_LINEAR;
 			const r32 angTol = RPC_SLEEP_ANGULAR;
 
-			if ( sqrLinVel > linTol || cbAngVel > angTol )
+			if ( sqrLinVel > linTol * linTol || cbAngVel > angTol * angTol )
 			{
 				minSleepTime = r32( 0.0 );
 				body->m_sleepTime = r32( 0.0 );
@@ -228,7 +240,7 @@ void rpcIsland::Add( rpcContactConstraint *contact )
 }
 
 //--------------------------------------------------------------------------------------------------
-void rpcIsland::Initialize( )
+void rpcIsland::Initialize( bool cached )
 {
 	for ( i32 i = 0; i < m_contactCount; ++i )
 	{
@@ -244,8 +256,15 @@ void rpcIsland::Initialize( )
 		c->mB = cc->bodyB->m_invMass;
 		c->restitution = cc->restitution;
 		c->friction = cc->friction;
-		c->indexA = cc->bodyA->m_islandIndex;
-		c->indexB = cc->bodyB->m_islandIndex;
+		// Snapshot local indices once. A shared ground body can occupy a
+		// different slot in each island on the cached substeps.
+		if ( !cached )
+		{
+			c->indexA = cc->bodyA->m_islandIndex;
+			c->indexB = cc->bodyB->m_islandIndex;
+		}
+		assert( m_bodies[ c->indexA ] == cc->bodyA );
+		assert( m_bodies[ c->indexB ] == cc->bodyB );
 
 		// Re-project the narrowphase result onto the CURRENT transforms. With
 		// decimated narrowphase (TGS) the stored world contact point can be a
