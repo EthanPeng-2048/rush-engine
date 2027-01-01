@@ -574,8 +574,8 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
 
             const float springForce = params_.SpringForce(compression, k);
             float damperForce = c * compressionRate;
-            // Only damp when compressing to avoid jacking.
-            if (compressionRate < 0.f) damperForce *= 0.35f;
+            // 回弹侧不再乘 0.35：那是分步差分时代的补丁（差分对任何位移都是一根
+            // c/dt 的假弹簧，回弹侧必须削才稳），换成解析滑柱速度后补丁失效且错误。
             // Cap the damper: a raycast miss/hit flicker makes the compression
             // rate enormous for a substep and used to launch the car into the air.
             const float damperCap = k * 0.30f;
