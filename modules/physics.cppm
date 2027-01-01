@@ -1092,6 +1092,7 @@ struct VehicleState {
     std::array<WheelState, 4> wheels;
     float ersCharge = 0.f;            // 0..1
     bool ersDeploying = false;
+    float ersPowerW = 0.f;  // signed local telemetry for motor audio
     bool drsActive = false;
     bool drsAvailable = false;
     WingMode wingMode = WingMode::ZMode;

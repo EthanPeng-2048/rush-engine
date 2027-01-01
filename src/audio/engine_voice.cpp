@@ -92,6 +92,8 @@ public:
         intake_.Reset();
         pulseLag_.Configure(sr_,.00031f,.00055f);
         pulseLag_.Reset(1.f);
+        pop_ = popPhase_ = 0.f;
+        popDecay_ = std::exp(-1.f/(sr_*.022f));
         gear_ = -1;
         cut_ = lift_ = lastLoad_ = previousHz_ = 0.f;
         cutDecay_ = std::exp(-1.f/(sr_*.030f));
@@ -160,6 +162,12 @@ public:
             pipe_[pipeIndex_] = .43f*sum - .32f*reflected;
             if (++pipeIndex_ == pipe_.size()) pipeIndex_=0;
             sum = (.92f*sum + .33f*reflected) * (1.f-cut_);
+            // Short pressure pulse with falling resonance on hot overrun.
+            if (pop_ > .0001f) {
+                popPhase_ += kTwoPi * (92.f + 130.f*pop_) / sr_;
+                sum += pop_ * (.68f*std::sin(popPhase_) + .82f*blast);
+                pop_ *= popDecay_;
+            }
             cut_ *= cutDecay_;
             lift_ *= liftDecay_;
 
@@ -180,6 +188,11 @@ private:
         if (load > 1.f) load = 1.f;
         if (gear_ >= 1 && input_.gear > gear_ && lastLoad_ > .3f) cut_ = .86f;
         if (lastLoad_ - load > .2f && rpm > 5000.f) lift_ = lastLoad_-load;
+        if (rpm > 7500.f && lastLoad_ > .65f &&
+            (load < .2f || (gear_ > 0 && input_.gear > gear_))) {
+            pop_ = lastLoad_ * (load < .2f ? 1.f : .55f);
+            popPhase_ = 0.f;
+        }
         gear_ = input_.gear;
         lastLoad_ = load;
         load = loadLag_.Process(load);
@@ -235,6 +248,7 @@ private:
     std::vector<float> pipe_;
     size_t pipeIndex_ = 0;
     int gear_ = -1;
+    float pop_ = 0.f, popPhase_ = 0.f, popDecay_ = 0.f;
     float previousHz_ = 0.f, lastLoad_ = 0.f, cut_ = 0.f, lift_ = 0.f;
     float cutDecay_ = 0.f, liftDecay_ = 0.f;
     std::unique_ptr<INoiseSource> noise_;

@@ -351,7 +351,11 @@ VehicleParams VehicleParamsForSeason(const std::string& season, const VehiclePar
     } else {
         missing("power_ice_kw", p.engine.maxTorque / (p.engine.peakRpm * 2.f * 3.14159265358979f / 60.f) * 0.001);
     }
-    if (have("power_ers_deploy_kw")) p.ers.deployPower = s.ersDeployKw * 1000.f;
+    if (have("power_ers_deploy_kw")) {
+        // CSV already specifies peak electrical power, including override.
+        p.ers.deployPower = s.ersDeployKw * 1000.f;
+        p.ers.overtakeMultiplier = 1.f;
+    }
     else missing("power_ers_deploy_kw", p.ers.deployPower * 0.001);
     if (have("power_ers_regen_kw")) p.ers.regenPower = s.ersRegenKw * 1000.f;
     else missing("power_ers_regen_kw", p.ers.regenPower * 0.001);
@@ -373,6 +377,21 @@ VehicleParams VehicleParamsForSeason(const std::string& season, const VehiclePar
     // 轴距必须用同一份数据里的值（上面已按 CSV 覆盖过 p.wheelbase）。
     if (have("drive_share")) {
         p.comTargetZ = (0.5f - s.driveShare) * p.wheelbase;
+        // Equivalent wheel rates (tyre and spring in series), 5 Hz, zeta 0.52.
+        const float omega = 31.415927f;
+        const float front = 0.5f * p.mass * (1.f - s.driveShare);
+        const float rear = 0.5f * p.mass * s.driveShare;
+        auto& ride = p.suspension;
+        ride.springKf = front * omega * omega;
+        ride.springKr = rear * omega * omega;
+        ride.damperCf = 1.04f * front * omega;
+        ride.damperCr = 1.04f * rear * omega;
+        // Keep roll support as wheel rates rise (bar acts on differential travel).
+        ride.kArbF = .16f * ride.springKf;
+        ride.kArbR = .12f * ride.springKr;
+        ride.suspensionRestLength = 0.112f + 9.81f / (omega * omega);
+        ride.suspensionMaxTravel = 0.055f;
+        ride.bumpStopTravel = 0.020f;
     } else {
         missing("drive_share", 0.5f - p.comTargetZ / p.wheelbase);
     }

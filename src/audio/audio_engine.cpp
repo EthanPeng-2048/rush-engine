@@ -100,6 +100,10 @@ struct AudioEngine::Impl {
 
     int turboIndex = -1;
     int ersIndex = -1;
+    std::vector<float> side;
+    int previousGear = 0;
+    float windHistory[128]{};
+    unsigned windCursor = 0;
     int neighborIndex = -1;
     bool sourceMuted[16]{};
 
@@ -124,6 +128,13 @@ struct AudioEngine::Impl {
             if (neighborSink) neighborSink->Set(i, neighbors[i].Read());
         }
         DrainEvents();
+        if (previousGear > 0 && input.gear > 0 && previousGear != input.gear && input.rpm > 2000.f) {
+            eventSink->Trigger({AudioEventKind::GearShift, .55f + .45f * input.throttle,
+                                static_cast<std::uint32_t>(input.gear)});
+        }
+        previousGear = input.gear;
+        std::fill_n(side.begin(), frames, 0.f);
+        neighborSink->SetSide(side.data());
 
         for (float& v : busBuf) v = 0.f;
 
@@ -143,22 +154,9 @@ struct AudioEngine::Impl {
         // --- 总线声像/增益 -> 立体声 ----------------------------------------
         PanGains pan[kBusCount];
         for (int bus = 0; bus < kBusCount; ++bus) pan[bus] = EqualPower(busPan[bus]);
-        // 邻车总线的声像跟着最近那辆邻车的方位（azimuthDeg: 0 = 正前，+ = 左）。
-        {
-            int nearest = -1;
-            float nearestDistance = 1e30f;
-            for (int i = 0; i < kAudioMaxNeighbors; ++i) {
-                if (!neighbors[i].Current().active) continue;
-                if (neighbors[i].Current().distanceM < nearestDistance) {
-                    nearestDistance = neighbors[i].Current().distanceM;
-                    nearest = i;
-                }
-            }
-            if (nearest >= 0) {
-                const float azRad = neighbors[nearest].Current().azimuthDeg * 0.01745329252f;
-                pan[static_cast<int>(AudioBus::Neighbor)] = EqualPower(-std::sin(azRad));
-            }
-        }
+        // Each neighbour supplies its own binaural mid/side pair.
+        const int neighborBus = static_cast<int>(AudioBus::Neighbor);
+        pan[neighborBus] = {1.f, 1.f};
 
         float busPeak[kBusCount] = {};
         for (int i = 0; i < frames; ++i) {
@@ -174,6 +172,18 @@ struct AudioEngine::Impl {
                 l += mono * pan[bus].left;
                 r += mono * pan[bus].right;
             }
+            if (neighborIndex >= 0 && !sourceMuted[neighborIndex]) {
+                l += side[i] * busGain[neighborBus];
+                r -= side[i] * busGain[neighborBus];
+            }
+            // Short decorrelated wind reflections, with exact mono fold-down.
+            const int windBus = static_cast<int>(AudioBus::Wind);
+            const float windSide = .24f * (windHistory[(windCursor+31)%128] -
+                                           windHistory[(windCursor+83)%128]);
+            windHistory[windCursor] = busBuf[windBus*config.blockFrames+i]*busGain[windBus];
+            windCursor = (windCursor+1)%128;
+            l += windSide;
+            r -= windSide;
             const int e = static_cast<int>(AudioBus::Engine);
             trackside.Mix(input.trackside, busBuf[e*config.blockFrames+i]*busGain[e],
                           busGain[static_cast<int>(AudioBus::Wind)], l, r);
@@ -290,6 +300,7 @@ rush::Result<std::unique_ptr<AudioEngine>> AudioEngine::Create(const Config& con
 
     const auto blockFrames = static_cast<std::size_t>(config.blockFrames);
     impl.busBuf.assign(blockFrames * static_cast<std::size_t>(kBusCount), 0.f);
+    impl.side.assign(blockFrames, 0.f);
     impl.scratch.assign(blockFrames, 0.f);
     impl.stereo.assign(blockFrames * 2U, 0.f);
     impl.meters.limiterGrDb = 0.f;
@@ -390,6 +401,9 @@ void AudioEngine::ResetState() {
     impl.eventHead.store(0, std::memory_order_relaxed);
     impl.eventTail.store(0, std::memory_order_relaxed);
     impl.eventsDropped.store(0, std::memory_order_relaxed);
+    impl.previousGear = 0;
+    impl.windCursor = 0;
+    std::fill_n(impl.windHistory, 128, 0.f);
     impl.inputs.Reset();
     for (auto& neighbor : impl.neighbors) neighbor.Reset();
     ResetMeters();
