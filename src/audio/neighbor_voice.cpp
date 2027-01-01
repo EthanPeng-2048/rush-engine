@@ -25,8 +25,14 @@ namespace {
 struct Ears {
     float history[192]{}, taps[2][96]{}, target[2][96]{};
     int cursor = 0;
+    float lastAz = 0.f, lastEl = 0.f;
+    bool moving = false;
 
     void Aim(float az, float el, bool fresh) {
+        moving = !fresh && (az != lastAz || el != lastEl);
+        if (!fresh && !moving) return;
+        lastAz = az;
+        lastEl = el;
         const float y = std::clamp(el / 20.f + 2.f, 0.f, 4.f);
         const int row = std::min(3, static_cast<int>(y));
         for (int ear = 0; ear < 2; ++ear) {
@@ -50,10 +56,17 @@ struct Ears {
         history[cursor] = history[cursor+96] = sample;
         float output[2]{};
         for (int ear = 0; ear < 2; ++ear) {
-            for (int j = 0; j < 96; ++j) {
-                const float start = taps[ear][j];
-                output[ear] += history[cursor+j]*(start+t*(target[ear][j]-start));
+            // Independent partial sums allow SIMD without fast-math.
+            float partial[8]{};
+            for (int j = 0; j < 96; j += 8) {
+                for (int lane = 0; lane < 8; ++lane) {
+                    const int k = j + lane;
+                    const float end = target[ear][k];
+                    const float coeff = moving ? end + (1.f-t)*(taps[ear][k]-end) : end;
+                    partial[lane] += history[cursor+k]*coeff;
+                }
             }
+            for (float v : partial) output[ear] += v;
         }
         mid += .5f*(output[0]+output[1]);
         side += .5f*(output[0]-output[1]);
