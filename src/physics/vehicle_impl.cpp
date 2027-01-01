@@ -570,13 +570,14 @@ void Suspension::Step(const CarFrame& frame, BodyHandle chassis, float wheelRadi
                 (compression - corner.compression) / std::max(dt, 1e-5f);
 
             const float springForce = params_.SpringForce(compression, k);
-            float damperForce = c * compressionRate;
-            // 回弹侧不再乘 0.35：那是分步差分时代的补丁（差分对任何位移都是一根
-            // c/dt 的假弹簧，回弹侧必须削才稳），换成解析滑柱速度后补丁失效且错误。
-            // Cap the damper: a raycast miss/hit flicker makes the compression
-            // rate enormous for a substep and used to launch the car into the air.
-            const float damperCap = k * 0.30f;
-            damperForce = Clampf(damperForce, -damperCap * 0.4f, damperCap);
+            // Digressive valves. Preserve the body-mode slope at low shaft
+            // speeds, then relieve sharp kerb inputs. Rebound has a later
+            // knee. Bound recontact impulses by shaft speed, not spring rate.
+            const float knee = compressionRate >= 0.f ? .25f : .40f;
+            const float speed = std::fabs(compressionRate);
+            const float effective = std::min(speed, knee) +
+                                    .12f * std::max(0.f, speed - knee);
+            const float damperForce = c * std::copysign(std::min(effective, 1.f), compressionRate);
             const float normalForce = std::max(0.f, springForce + damperForce);
 
             corner.grounded = true;
