@@ -160,7 +160,9 @@ struct AudioNeighborInput {
     float speedMps = 0.f;
     float rpm = 0.f;
     float throttle = 0.f;
-    float azimuthDeg = 0.f;   // 方位（0 = 正前方，+90 = 右）
+    float azimuthDeg = 0.f;   // 方位（0 = 正前方，+90 = 左）
+    float elevationDeg = 0.f;
+    int sourceId = 0;  // stable roster slot within a race
     bool active = false;
 };
 
@@ -269,6 +271,7 @@ class INeighborSink {
 public:
     virtual ~INeighborSink() = default;
     virtual int Capacity() const = 0;
+    virtual void SetSide(float* side) = 0;
     virtual void Set(int index, const AudioNeighborInput& input) = 0;
 };
 

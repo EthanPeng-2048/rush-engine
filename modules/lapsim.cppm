@@ -57,7 +57,7 @@ struct CarSpec {
 
     // 动力：ICE 功率 + MGU-K 部署功率；部署受每圈电量预算约束（见 §ERS 能量账）
     float icePowerKw = 620.f;        // kW
-    float ersDeployKw = 129.f;       // kW，MGU-K 峰值
+    float ersDeployKw = 120.f;       // kW，MGU-K 峰值
     float ersRegenKw = 120.f;        // kW，制动回收峰值
     float ersEnergyMJ = 4.0f;        // MJ，ES 每圈可部署的电量
     float ersRecoverMJ = 2.0f;       // MJ，每圈可回收的电量（规则上限）

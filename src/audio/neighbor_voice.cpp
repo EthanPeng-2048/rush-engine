@@ -18,6 +18,48 @@ module rush.engine.audio;
 namespace apex {
 namespace {
 
+#include "kemar.inc"
+
+// 48 kHz KEMAR HRIRs, mirrored for the right ear. Interpolate directions
+// once per block and crossfade the filters across the block.
+struct Ears {
+    float history[192]{}, taps[2][96]{}, target[2][96]{};
+    int cursor = 0;
+
+    void Aim(float az, float el, bool fresh) {
+        const float y = std::clamp(el / 20.f + 2.f, 0.f, 4.f);
+        const int row = std::min(3, static_cast<int>(y));
+        for (int ear = 0; ear < 2; ++ear) {
+            const float x = (ear ? -az : az) / 15.f;
+            const int col = static_cast<int>(std::floor(x));
+            const int a = (col % 24 + 24) % 24, b = (a + 1) % 24;
+            for (int j = 0; j < 96; ++j) {
+                auto horizontal = [&](int r) {
+                    return kLeft[r][a][j] + (x-col)*(kLeft[r][b][j]-kLeft[r][a][j]);
+                };
+                const float lo = horizontal(row);
+                if (!fresh) taps[ear][j] = target[ear][j];
+                target[ear][j] = (lo + (y-row)*(horizontal(row+1)-lo)) / 16384.f;
+                if (fresh) taps[ear][j] = target[ear][j];
+            }
+        }
+    }
+
+    void Mix(float sample, float t, float& mid, float& side) {
+        cursor = cursor ? cursor-1 : 95;
+        history[cursor] = history[cursor+96] = sample;
+        float output[2]{};
+        for (int ear = 0; ear < 2; ++ear) {
+            for (int j = 0; j < 96; ++j) {
+                const float start = taps[ear][j];
+                output[ear] += history[cursor+j]*(start+t*(target[ear][j]-start));
+            }
+        }
+        mid += .5f*(output[0]+output[1]);
+        side += .5f*(output[0]-output[1]);
+    }
+};
+
 constexpr double kTwoPi = 6.28318530717958647692;
 
 class NeighborVoice final : public ISoundSource, public INeighborSink {
@@ -88,10 +130,13 @@ public:
         nearestIndex_ = -1;
     }
 
+    void SetSide(float* side) override { side_ = side; }
     int Capacity() const override { return kAudioMaxNeighbors; }
 
     void Set(int index, const AudioNeighborInput& input) override {
         if (index < 0 || index >= kAudioMaxNeighbors) return;
+        Car& car = cars_[static_cast<std::size_t>(index)];
+        if (car.in.sourceId != input.sourceId) car.wasActive = false;
         cars_[static_cast<std::size_t>(index)].in = input;
     }
 
@@ -125,10 +170,6 @@ public:
                 car.delay[static_cast<std::size_t>(car.writeIdx)] = sample;
                 car.writeIdx = (car.writeIdx + 1) % size;
 
-                // 读指针 = 传播延迟 + 多普勒。块首把"写指针 - 延迟"的偏差均摊到
-                // 整块上（不是反馈环）：自洽的输入下偏差恒为 0，移调完全由
-                // readStep 给出；不自洽的输入（距离不变却报了接近速度）会平滑地
-                // 回到真实延迟，不会每块咔一下，也不会让延迟无限漂移。
                 car.readPos += car.readStep + car.correction;
                 while (car.readPos < 0.0) car.readPos += static_cast<double>(size);
                 while (car.readPos >= static_cast<double>(size)) car.readPos -= static_cast<double>(size);
@@ -142,13 +183,15 @@ public:
 
                 // --- 空气吸收 + 距离低通 + 距离衰减 --------------------------
                 const float out = car.airLpf.Process(delayed) * car.attenNow;
-                dst[i] += out;
+                if (side_) car.ears.Mix(out, float(i+1)/frames, dst[i], side_[i]);
+                else dst[i] += out;
             }
         }
     }
 
 private:
     struct Car {
+        Ears ears;
         AudioNeighborInput in{};
         bool wasActive = false;
         double theta = 0.0;
@@ -187,9 +230,17 @@ private:
                 car.wasActive = false;
                 continue;
             }
+            const bool fresh = !car.wasActive;
+            if (fresh) {
+                car.ears = {};
+                std::fill(car.delay.begin(), car.delay.end(), 0.f);
+                car.airLpf.Reset();
+                car.tyreBand.Reset();
+            }
+            car.ears.Aim(car.in.azimuthDeg, car.in.elevationDeg, fresh);
             car.wasActive = true;
             float dist = car.in.distanceM;
-            if (dist < refDist_) dist = refDist_;  // 近场：不衰减也不继续拉近延迟
+            if (dist < refDist_) dist = refDist_;  // 近场：不衰减
             if (dist > maxDist_) dist = maxDist_;
 
             car.fireHz = car.in.rpm * 3.f / 60.f;  // 邻车按 6 缸四冲程（docs/audio.md §4）
@@ -202,19 +253,26 @@ private:
             if (closing < -limit) closing = -limit;
             const float target = 1.f / (1.f - closing / soundSpeed_);
             car.dopplerLag.ConfigureInterval(dt, dopplerTau_, dopplerTau_);
+            if (fresh) car.dopplerLag.Reset(target);
             car.doppler = car.dopplerLag.Process(target);
             car.readStep = static_cast<double>(car.doppler);
-            car.delaySamples = static_cast<double>(dist / soundSpeed_ * sr_);
+            car.delaySamples = static_cast<double>(std::max(.1f, car.in.distanceM) / soundSpeed_ * sr_ * car.doppler);
             const double maxSamples = static_cast<double>(car.delay.size() - 4);
             if (car.delaySamples > maxSamples) car.delaySamples = maxSamples;
 
-            // 块首偏差（读指针与"写指针 - 传播延迟"的距离），均摊到整块：
-            // 自洽输入下恒为 0；不自洽时平滑收敛，不产生跳变。
+            // Retarded distance for constant radial speed. Slew telemetry
+            // jitter slowly so frame updates do not modulate pitch.
             const double size = static_cast<double>(car.delay.size());
-            double error = static_cast<double>(car.writeIdx) - car.delaySamples - car.readPos;
-            while (error > 0.5 * size) error -= size;
-            while (error < -0.5 * size) error += size;
-            car.correction = frames > 0 ? error / static_cast<double>(frames) : 0.0;
+            const double desired = car.writeIdx - car.delaySamples;
+            if (fresh) car.readPos = desired;
+            double error = desired - car.readPos;
+            while (error > .5*size) error -= size;
+            while (error < -.5*size) error += size;
+            car.correction = std::clamp(error / (.12*sr_), -.15, .15);
+            const double lag = car.delaySamples + error;
+            if (frames > 0)
+                car.correction = std::clamp(car.readStep + car.correction,
+                    1.0+(lag-size+2)/frames, 1.0+(lag-2)/frames) - car.readStep;
 
             car.attenNow = gain_ * std::pow(refDist_ / dist, attenExp_);
             float speed = std::fabs(car.in.speedMps);
@@ -235,6 +293,7 @@ private:
     }
 
     float sr_ = 48000.f;
+    float* side_ = nullptr;
     Car cars_[kAudioMaxNeighbors];
     std::vector<EngineHarmonicRow> harmonics_;
     float soundSpeed_ = 343.f, refDist_ = 10.f, maxDist_ = 120.f, attenExp_ = 1.f;

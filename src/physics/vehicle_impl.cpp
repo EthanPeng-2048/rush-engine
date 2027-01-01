@@ -1595,6 +1595,7 @@ void Vehicle::StepShaped(const CarInput& input, const DriverControls::Output& ct
     state_.steerAngleDeg = aid.steer * kRadToDeg;
     state_.ersCharge = ers_.StateRef().charge;
     state_.ersDeploying = ers_.StateRef().deploying;
+    state_.ersPowerW = ers_.StateRef().power;
     state_.frontDownforce = aero_.StateRef().frontDownforce;
     state_.rearDownforce = aero_.StateRef().rearDownforce;
     state_.dragForce = aero_.StateRef().dragForce;

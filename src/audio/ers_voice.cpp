@@ -58,6 +58,8 @@ public:
     }
 
     void Reset() override {
+        pitch_.Configure(sr_, .012f, .012f);
+        pitch_.Reset(0.f);
         phase_ = 0.f;
         band_.Reset();
         if (noise_) noise_->Reset(0x31c0ffeeu);
@@ -73,11 +75,11 @@ public:
         const float invSr = 1.f / sr_;
         for (int i = 0; i < frames; ++i) {
             const float level = level_.Process(blockGain_);
-            const float f = freq_;
+            const float f = pitch_.Process(freq_);
             phase_ += static_cast<float>(kTwoPi * f * invSr);
             if (phase_ > 6.2831853f) phase_ -= 6.2831853f;
             const float s1 = std::sin(phase_);
-            const float s2 = std::sin(2.f * phase_);
+            const float s2 = f < .235f*sr_ ? std::sin(2.f * phase_) : 0.f;
             const float band = band_.Process(noise_->Next());
             const float out = (toneBlend_ * (s1 + harm2_ * s2) + (1.f - toneBlend_) * band * 2.0f) * level;
             dst[i] += out;
@@ -110,11 +112,16 @@ private:
 
         // 回收时换成窄带低一档的"发电机"音色，增益按数据降。
         freq_ = deploying ? freqBase_ + freqSpan_ * powerFrac_ : freqBase_ * recoverRatio_;
+        // MGU-K is geared to the crank. Power sets loudness, shaft speed
+        // tracks the sweep even when electrical power is capped.
+        freq_ *= .45f + .55f * std::fmin(1.f, std::fabs(input_.rpm)/12000.f);
+        freq_ = std::fmin(freq_, .45f*sr_);
         const float curveGain = std::pow(powerFrac_, 0.7f);
         blockGain_ = gain_ * curveGain * (deploying ? 1.f : recoverGain_);
         band_.Configure(FilterType::BandPass, sr_, freq_, q_);
     }
 
+    OnePoleLag pitch_;
     float sr_ = 48000.f;
     const AudioTables* tables_ = nullptr;
     std::string season_ = "2025";

@@ -65,6 +65,10 @@ public:
         speed_.Reset(0.f);
         whistle_.Reset();
         surgeFilter_.Reset();
+        vent_.Reset();
+        vent_.Configure(FilterType::BandPass, sr_, 4400.f, .72f);
+        ventEnv_ = 0.f;
+        ventDecay_ = std::exp(-1.f / (sr_ * .072f));
         surgeEnv_ = 0.f;
         surgePhase_ = 0.f;
         whistlePhase_ = 0.f;
@@ -103,6 +107,11 @@ public:
                         surgeEnv_ * surgeGain_ * flutter;
                 surgeEnv_ *= surgeDecayCoef_;
             }
+            // Broadband bypass-valve discharge precedes the slower flutter.
+            if (ventEnv_ > .0001f) {
+                surge += vent_.Process(noise_->Next()) * ventEnv_ * surgeGain_;
+                ventEnv_ *= ventDecay_;
+            }
             dst[i] += whistle + surge;
         }
     }
@@ -125,13 +134,14 @@ private:
         const float f = hzMin_ + (hzMax_ - hzMin_) * std::pow(nt, curve_);
         whistle_.Configure(FilterType::BandPass, sr_, f, whistleQ_);
         surgeFilter_.Configure(FilterType::BandPass, sr_, surgeHz_, surgeQ_);
-        surgeDecayCoef_ = std::exp(-dt / surgeDecay_);
+        surgeDecayCoef_ = std::exp(-1.f / (sr_ * surgeDecay_));
 
         // 收油速率触发喘振：节气门掉得够快、涡轮还在高转速。
         if (havePrev_ && dt > 0.f) {
             const float dropRate = (prevThrottle_ - throttle) / dt;
-            if (dropRate > surgeDropRate_ && nt > surgeThreshold_ && surgeEnv_ <= 1e-4f) {
-                surgeEnv_ = 1.f;
+            if (dropRate > surgeDropRate_ && nt > surgeThreshold_ && prevThrottle_ - throttle > .12f) {
+                ventEnv_ = nt * (prevThrottle_ - throttle);
+                surgeEnv_ = ventEnv_;
             }
         }
         prevThrottle_ = throttle;
@@ -141,6 +151,8 @@ private:
     float sr_ = 48000.f;
     AudioSourceInput input_{};
     OnePoleLag speed_;
+    float ventEnv_ = 0.f, ventDecay_ = 0.f;
+    Biquad vent_;
     Biquad whistle_, surgeFilter_;
     std::unique_ptr<INoiseSource> noise_;
 
