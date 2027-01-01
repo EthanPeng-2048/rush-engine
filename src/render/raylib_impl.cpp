@@ -11,6 +11,19 @@ module;
 #include "rlgl.h"
 #include "raymath.h"
 
+#if !defined(__EMSCRIPTEN__) && (defined(PLATFORM_DESKTOP) || defined(PLATFORM_DESKTOP_GLFW))
+// raylib embeds GLFW privately. Only its window/context ABI is needed here.
+#define RUSH_SHARED_GL_CONTEXT
+struct GLFWwindow;
+extern "C" {
+GLFWwindow* glfwGetCurrentContext();
+void glfwMakeContextCurrent(GLFWwindow*);
+void glfwWindowHint(int, int);
+GLFWwindow* glfwCreateWindow(int, int, const char*, struct GLFWmonitor*, GLFWwindow*);
+void glfwDestroyWindow(GLFWwindow*);
+}
+#endif
+
 module rush.engine.render;
 import rush.engine.core;
 
@@ -77,6 +90,9 @@ void ClampToScreen(int& width, int& height) {
 }  // namespace
 
 struct RaylibBackend::Impl {
+#ifdef RUSH_SHARED_GL_CONTEXT
+    GLFWwindow* uploadWindow = nullptr;
+#endif
     ::Camera3D camera{};
     // SetCamera 收到的那份（BeginFrame 算太阳高光要用 up/fovy，::Camera3D 里也有，
     // 但 PlanSunGlow 吃的是引擎的 CameraDesc，留一份免得来回转换）。
@@ -224,6 +240,9 @@ void RaylibBackend::Shutdown() {
     if (impl_->texUnlitShader.id) UnloadShader(impl_->texUnlitShader);
     if (impl_->litShader.id != 0) UnloadShader(impl_->litShader);
     if (impl_->colorShader.id != 0) UnloadShader(impl_->colorShader);
+#ifdef RUSH_SHARED_GL_CONTEXT
+    if (impl_->uploadWindow) glfwDestroyWindow(impl_->uploadWindow);
+#endif
     delete impl_;
     impl_ = nullptr;
     if (IsWindowReady()) CloseWindow();
@@ -231,6 +250,45 @@ void RaylibBackend::Shutdown() {
 
 bool RaylibBackend::ShouldClose() const {
     return ::WindowShouldClose();
+}
+
+bool RaylibBackend::PrepareTextureContext() {
+#ifdef RUSH_SHARED_GL_CONTEXT
+    if (impl_->uploadWindow) return true;
+    auto* main = glfwGetCurrentContext();
+    if (!main) return false;
+    constexpr int visible = 0x00020004;  // GLFW_VISIBLE
+    glfwWindowHint(visible, 0);
+    impl_->uploadWindow = glfwCreateWindow(1, 1, "Texture transfer", nullptr, main);
+    glfwWindowHint(visible, 1);
+    if (impl_->uploadWindow) return true;
+    std::fprintf(stderr, "render: no shared context, using frame-budgeted uploads\n");
+#endif
+    return false;
+}
+
+bool RaylibBackend::BindTextureContext() {
+#ifdef RUSH_SHARED_GL_CONTEXT
+    if (impl_->uploadWindow) {
+        glfwMakeContextCurrent(impl_->uploadWindow);
+        return glfwGetCurrentContext() == impl_->uploadWindow;
+    }
+#endif
+    return false;
+}
+
+void RaylibBackend::ReleaseTextureContext() {
+#ifdef RUSH_SHARED_GL_CONTEXT
+    // Ensure all graphics writes are visible before main adopts the scene.
+    glFinish();
+    glfwMakeContextCurrent(nullptr);
+#endif
+}
+
+void RaylibBackend::BeginUiFrame() {
+    ::BeginDrawing();
+    if (impl_->statsEnabled) impl_->frameStartSeconds = ::GetTime();
+    ::ClearBackground(::Color{0,0,0,255});
 }
 
 void RaylibBackend::BeginFrame() {
@@ -480,7 +538,7 @@ TextureHandle RaylibBackend::CreateTexture(const TextureData& data) {
     img.data = const_cast<unsigned char*>(data.pixels);
     img.width = data.width;
     img.height = data.height;
-    img.mipmaps = 1;
+    img.mipmaps = data.mipLevels;
     img.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
     ::Texture2D tex = LoadTextureFromImage(img);
     if (tex.id == 0) return kInvalidTexture;
@@ -491,7 +549,7 @@ TextureHandle RaylibBackend::CreateTexture(const TextureData& data) {
     // 1×1 的占位贴图（车壳用 1×1 白贴图去走 lit 分支，见 car_visual.cpp）没有 mip
     // 可生成，raylib 会为此告警，所以小图只开双线性。
     if (tex.width > 1 && tex.height > 1) {
-        ::GenTextureMipmaps(&tex);
+        if (tex.mipmaps == 1) ::GenTextureMipmaps(&tex);
         ::SetTextureFilter(tex, TEXTURE_FILTER_TRILINEAR);
 #ifndef __EMSCRIPTEN__
         if (data.finish != SurfaceFinish::Standard)

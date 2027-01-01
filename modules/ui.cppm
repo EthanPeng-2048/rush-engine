@@ -92,7 +92,7 @@ public:
     // every navigation key (so W/A/S/D type instead of moving focus); Enter
     // reports Activate and Escape reports Back. Put a text field on its own
     // screen instead of mixing it with navigable rows.
-    UiAction Update(UiScreen& screen, const InputState& in);
+    UiAction Update(UiScreen& screen, const InputState& in, IRenderer* renderer = nullptr);
 
     // Draw the screen: background, title, rows, focus highlight, hint.
     void Draw(const UiScreen& screen, IRenderer& renderer) const;

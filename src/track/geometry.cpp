@@ -77,7 +77,7 @@ bool ReadFileBytes(const std::string& path, std::vector<uint8_t>& out) {
     return static_cast<bool>(in);
 }
 
-SurfaceTexture LoadSurfaceTexture(IRenderer& renderer, const SurfaceMap& spec) {
+SurfaceTexture LoadSurfaceTexture(IRenderResources& renderer, const SurfaceMap& spec) {
     SurfaceTexture out;
     out.tile = spec.tileMeters;
     const std::string path = DataPath(spec.file);
@@ -229,7 +229,7 @@ void PushQuadColors(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Ve
 
 // A four-metre precast panel with tie holes, joints and road grime.
 // Same vertex budget and batching as a plain vertical wall.
-TextureHandle PanelTexture(IRenderer& renderer) {
+TextureHandle PanelTexture(IRenderResources& renderer) {
     constexpr int w = 256, h = 64;
     std::vector<uint8_t> pixels(w * h * 4, 255);
     for (int y = 0; y < h; ++y) {
@@ -370,7 +370,7 @@ void PushStripQuad(MeshChunker& chunker, const Vec3& a, const Vec3& b, const Vec
 
 }  // namespace
 
-void Track::BuildGeometry(const MapData& map, IRenderer& renderer) {
+void Track::BuildGeometry(const MapData& map, IRenderResources& renderer) {
     if (corridors_.empty()) return;
 
     constexpr size_t kMaxVerts = 60000;

@@ -209,10 +209,10 @@ public:
     // 报"哪里的细分不够"，不该为了一个数值去造一个物理世界。Cells() 之后可用。
     void BuildTessellation(const MapData& map);
 
-    // 主线程的一半：生成并上传渲染网格（渲染器非线程安全）。
-    void BuildMeshes(const MapData& map, IRenderer& renderer);
+    // 生成网格。异步调用需由 IRenderResources 把上传分发给持有对应图形上下文的线程。
+    void BuildMeshes(const MapData& map, IRenderResources& renderer);
 
-    void Dispose(IRenderer& renderer);
+    void Dispose(IRenderResources& renderer);
 
     // ---- 唯一的几何来源（docs/track-v4.md §4.1）----
     // 弧长处的横断面：与两侧样品各自的断面按 t 线性插值。网格、碰撞、查询、
@@ -345,7 +345,7 @@ private:
     void Resample(const MapData& map, float spacing);
     void Tessellate();
     void BuildCollision(const MapData& map, IPhysicsWorld& world);
-    void BuildGeometry(const MapData& map, IRenderer& renderer);
+    void BuildGeometry(const MapData& map, IRenderResources& renderer);
     void ExpandWalls(const MapData& map);
     void ExpandMarkings(const MapData& map);
     // 地形查询的候选索引：terrainRefs_ 是一个样品一条（5000 条量级），每次

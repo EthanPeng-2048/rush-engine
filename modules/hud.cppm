@@ -48,6 +48,7 @@ struct Rival {
     float progress = 0.f;    // 圈数 + 圈内比例（Racer::progress）
     float raceTime = 0.f;
     float bestLapTime = 0.f;
+    Vec3 worldPosition{};
     float arcFrac = 0.f;     // 本圈内位置 0..1（小地图用）
     bool isPlayer = false;
     std::string name;

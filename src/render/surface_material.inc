@@ -10,12 +10,12 @@ struct SurfaceMaps {
 
 SurfaceMaps SurfaceDetail(const TextureData& src) {
     const int w = src.width, h = src.height;
-    auto upload = [](const unsigned char* pixels, int width, int height) {
-        ::Image img{const_cast<unsigned char*>(pixels), width, height, 1,
+    auto upload = [](const unsigned char* pixels, int width, int height, int levels = 1) {
+        ::Image img{const_cast<unsigned char*>(pixels), width, height, levels,
                     PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
         auto tex = LoadTextureFromImage(img);
         if (tex.id && width > 1 && height > 1) {
-            GenTextureMipmaps(&tex);
+            if (levels == 1) GenTextureMipmaps(&tex);
             SetTextureFilter(tex, TEXTURE_FILTER_TRILINEAR);
 #ifndef __EMSCRIPTEN__
             SetTextureFilter(tex, TEXTURE_FILTER_ANISOTROPIC_4X);
@@ -27,8 +27,8 @@ SurfaceMaps SurfaceDetail(const TextureData& src) {
     // Flat tangent normal, dielectric, unoccluded.
     const unsigned char flat[] = {128, 128, 255, 255};
     const unsigned char matte[] = {255, 185, 0, 255};
-    return {src.normalGL ? upload(src.normalGL,w,h) : upload(flat,1,1),
-            src.arm ? upload(src.arm,w,h) : upload(matte,1,1), src.finish};
+    return {src.normalGL ? upload(src.normalGL,w,h,src.mipLevels) : upload(flat,1,1),
+            src.arm ? upload(src.arm,w,h,src.mipLevels) : upload(matte,1,1), src.finish};
 }
 
 #if defined(__EMSCRIPTEN__)

@@ -422,6 +422,12 @@ void InputSystem::RunRecognizers(const RawFrame& frame, double tSec) {
 }
 
 void InputSystem::Consume(InputState& out) {
+    auto& p = out.pointer;
+    p = source_.Pointer();
+    p.moved = p.x != previousPointer_.x || p.y != previousPointer_.y;
+    p.pressed = p.left && !previousPointer_.left;
+    p.back = p.right && !previousPointer_.right;
+    previousPointer_ = p;
     // IDs are process-wide and never recycled. Intern before locking the
     // action map, then sample every axis from the same recognizer tick.
     static const auto throttle = InternInputName("throttle");
